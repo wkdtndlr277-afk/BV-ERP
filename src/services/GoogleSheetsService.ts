@@ -1530,6 +1530,17 @@ export class GoogleSheetsService {
       const cands = codesByName[normName(name)];
       return cands && cands.size === 1 ? [...cands][0] : code;
     };
+    // ★ v3.10.7: 기록된 입고량보다 많이 쓴 경우(배합·계량 편차, 입고 누락) 재고부족 줄 대신
+    //   생산일에 소비기한이 유효한 가장 최근 입고 LOT에 붙인다 (그날 실제로 쓰던 LOT)
+    const latestValidLot = (lots: any[], d: string) => {
+      let best: any = null;
+      for (const l of lots) {
+        if (l.inboundDate && l.inboundDate > d) continue;
+        if (l.expiry && l.expiry < d) continue;
+        if (!best || (l.inboundDate || '') > (best.inboundDate || '')) best = l;
+      }
+      return best;
+    };
 
     // ★★★ v3.5.95: 소비기한 만료 LOT 필터링을 위한 기준일 ★★★
     const today = new Date().toISOString().split('T')[0];  // YYYY-MM-DD
@@ -1675,6 +1686,13 @@ export class GoogleSheetsService {
               }
               
               // 재고 부족
+              const fbSf = remainingUsage > 0.0005 ? latestValidLot(lots, cleanDate) : null;
+              if (fbSf) {
+                fbSf.remaining -= remainingUsage;
+                newRows.push([`'${cleanDate}`, productLot, sfCode, `[${item.materialCode}]${sfItem.materialName}`, Math.round(remainingUsage * 10000) / 10000, fbSf.lot, fbSf.expiry]);
+                dateRowCount++;
+                remainingUsage = 0;
+              }
               if (remainingUsage > 0.0005) {  // v3.9.5: 반올림 잔여분은 재고부족으로 기록하지 않음
                 newRows.push([
                   `'${cleanDate}`,
@@ -1747,6 +1765,13 @@ export class GoogleSheetsService {
           }
           
           // 재고 부족 시 로트 없이 기록
+          const fb = remainingUsage > 0.0005 ? latestValidLot(lots, cleanDate) : null;
+          if (fb) {
+            fb.remaining -= remainingUsage;
+            newRows.push([`'${cleanDate}`, productLot, mCode, item.materialName, Math.round(remainingUsage * 10000) / 10000, fb.lot, fb.expiry]);
+            dateRowCount++;
+            remainingUsage = 0;
+          }
           if (remainingUsage > 0.0005) {  // v3.9.5: 반올림 잔여분 제외
             const expiredNote = skippedExpiredLots.length > 0 
               ? `재고부족(만료LOT제외)` 

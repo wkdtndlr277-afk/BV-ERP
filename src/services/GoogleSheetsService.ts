@@ -122,6 +122,9 @@ export function sortLotsFEFO(lots: LotPoolItem[]) {
 
 /** 원료입고 시트 행(A:입고일자, B:원료코드, D:로트, E:입고량, H:소비기한, I:잔량) → 기준일 시점 LOT 풀 */
 // ★ v3.10.6: 같은 원료가 두 코드로 입고되는 경우 (BOM 코드로 합친다). 입고 LOT 번호는 그대로 둔다.
+// ★ v3.10.8: 입고 즉시 사용 원료 — 재고로 두지 않음(수불부 제외), 생산일보에는 직전 입고 LOT 표시
+export const DIRECT_USE_CODES = new Set<string>(['R023']);  // 두부
+
 export const MATERIAL_ALIAS: Record<string, string> = {
   R76: 'R102',   // 유기농강력(터키) — BOM은 R102 '유기농강력(터키) R76', 입고는 대부분 R76
 };
@@ -1530,6 +1533,14 @@ export class GoogleSheetsService {
       const cands = codesByName[normName(name)];
       return cands && cands.size === 1 ? [...cands][0] : code;
     };
+    const directUseRow = (code: string, name: string, qty: number, d: string, productLot: string) => {
+      let best: any = null;
+      for (const l of (inboundByMaterial[code] || [])) {
+        if (l.inboundDate && l.inboundDate > d) continue;
+        if (!best || (l.inboundDate || '') > (best.inboundDate || '')) best = l;
+      }
+      return [`'${d}`, productLot, code, name, Math.round(qty * 10000) / 10000, best ? best.lot : '입고즉시사용', '입고즉시사용'];
+    };
     // ★ v3.10.7: 기록된 입고량보다 많이 쓴 경우(배합·계량 편차, 입고 누락) 재고부족 줄 대신
     //   생산일에 소비기한이 유효한 가장 최근 입고 LOT에 붙인다 (그날 실제로 쓰던 LOT)
     const latestValidLot = (lots: any[], d: string) => {
@@ -1648,6 +1659,11 @@ export class GoogleSheetsService {
               // 실제 원료에 대해 FEFO 매칭 (기존 로직 재사용)
               let remainingUsage = realUsage;
               const sfCode = effCode(sfItem.materialCode, sfItem.materialName);
+              if (DIRECT_USE_CODES.has(sfCode)) {
+                newRows.push(directUseRow(sfCode, `[${item.materialCode}]${sfItem.materialName}`, realUsage, cleanDate, productLot));
+                dateRowCount++;
+                continue;
+              }
               const lots = orderOpenFirst(inboundByMaterial[sfCode] || [], sfCode, cleanDate);
               const skippedExpiredLots: string[] = [];
               
@@ -1723,6 +1739,11 @@ export class GoogleSheetsService {
           // 소비기한 빠른 LOT부터 차감하되, 만료된 LOT는 건너뜀
           let remainingUsage = totalUsage;
           const mCode = effCode(item.materialCode, item.materialName);
+          if (DIRECT_USE_CODES.has(mCode)) {
+            newRows.push(directUseRow(mCode, item.materialName, remainingUsage, cleanDate, productLot));
+            dateRowCount++;
+            continue;
+          }
           const lots = orderOpenFirst(inboundByMaterial[mCode] || [], mCode, cleanDate);
           const skippedExpiredLots: string[] = [];  // 만료로 건너뛴 LOT 목록
           
@@ -1863,7 +1884,7 @@ export class GoogleSheetsService {
       }
       for (const r of dry.newRows || []) {
         const code = r[2]?.toString() || ''; const d = normDate(r[0]);
-        if (!code || code.startsWith('SF') || String(r[5]).startsWith('재고미관리')) continue;
+        if (!code || code.startsWith('SF') || String(r[5]).startsWith('재고미관리') || DIRECT_USE_CODES.has(code)) continue;
         nameOf[code] ||= (r[3]?.toString() || code).replace(/^\[[^\]]*\]/, '');
         ((delta[code] ||= {})[d] = (delta[code][d] || 0) - (parseFloat(r[4]?.toString() || '0') || 0));
       }
@@ -1956,7 +1977,7 @@ export class GoogleSheetsService {
 
     const r4 = (n: number) => Math.round(n * 10000) / 10000;
     // 정제수(물)는 재고 관리 대상이 아님
-    for (const code of Object.keys(info)) if ((info[code].name || '').includes('정제수')) delete info[code];
+    for (const code of Object.keys(info)) if ((info[code].name || '').includes('정제수') || DIRECT_USE_CODES.has(code)) delete info[code];
     const codes = Object.keys(info).sort((a, b) => {
       const ma = a.match(/^([A-Z]+)(\d+)$/), mb = b.match(/^([A-Z]+)(\d+)$/);
       if (ma && mb && ma[1] === mb[1]) return parseInt(ma[2]) - parseInt(mb[2]);

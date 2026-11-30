@@ -255,3 +255,18 @@ describe('v3.10.7 overuse → latest valid lot', () => {
     expect(lm.every((r: any[]) => r[5] === 'EGG-0920' || String(r[5]).startsWith('기존재고-'))).toBe(true);
   });
 });
+
+describe('v3.10.8 입고 즉시 사용(두부)', () => {
+  it('R023 usage uses latest received lot even after expiry, excluded from ledger, no 재고부족', async () => {
+    const svc: any = new FakeSheets({
+      원료입고: [['2026-08-20', 'R023', '두부', 'TOFU-0820', 6, 'kg', '', '2026-08-27', 6]],
+      BOM마스터: [['P1', '빵', 'R023', '두부', 0.1, 'kg']],
+      생산실적: [['2026-10-01', 'P1', '빵', 2, '261001']],
+      로트매칭: [], 일별수불부: [],
+    });
+    await svc.rebuildStockRange('2026-09-01', '2026-10-31');
+    const lm = svc.sheets['로트매칭'].filter((r: any[]) => r.length && r[2] === 'R023');
+    expect(lm.length).toBe(1); expect(lm[0][5]).toBe('TOFU-0820'); expect(lm[0][6]).toBe('입고즉시사용');
+    expect(svc.sheets['일별수불부'].some((r: any[]) => r[1] === 'R023')).toBe(false);
+  });
+});

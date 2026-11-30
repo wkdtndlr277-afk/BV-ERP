@@ -229,7 +229,7 @@ siteForms.get('/lot-trace', async (c) => {
 
   const inboundInfo = async (lots: string[]) => {
     const out: Record<string, any> = {};
-    const real = [...new Set(lots)].filter((l) => l && !/^(기초재고보정|재고미관리|N\/A|재고부족)/.test(l));
+    const real = [...new Set(lots)].filter((l) => l && !/^(기존재고-|기초재고보정|재고미관리|N\/A|재고부족)/.test(l));
     for (let i = 0; i < real.length; i += 50) {
       const part = real.slice(i, i + 50);
       const rs = await db.prepare(`SELECT lot_number, supplier, inbound_date, expiry_date, quality_status FROM inbound WHERE lot_number IN (${part.map(() => '?').join(',')})`).bind(...part).all<any>();
@@ -256,7 +256,7 @@ siteForms.get('/lot-trace', async (c) => {
         return {
           item_code: String(r[2] || ''), item_name: String(r[3] || '').replace(/^\[([^\]]*)\](.*)$/, '$2 (반제품 $1 경유)'), lot_number: ml,
           usage_qty: Math.round(num(r[4]) * 10000) / 10000, unit: 'kg',
-          expiry_date: cleanDate(r[6]) || ib?.expiry_date || '', supplier: ib?.supplier || (ml.startsWith('기초재고보정') ? '수불보정' : ''),
+          expiry_date: cleanDate(r[6]) || ib?.expiry_date || '', supplier: ib?.supplier || (/^(기존재고-|기초재고보정)/.test(ml) ? '기존재고' : ''),
           inbound_date: ib?.inbound_date || '', quality_status: ib?.quality_status || '',
         };
       }).sort((a, b) => a.item_code.localeCompare(b.item_code));

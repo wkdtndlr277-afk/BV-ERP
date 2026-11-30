@@ -236,3 +236,22 @@ describe('v3.10.6 real-lot opening', () => {
     expect(bumpRealOpeningLot(rows, 'R2', 5, '2026-09-01')).toBe(false);
   });
 });
+
+describe('v3.10.7 overuse → latest valid lot', () => {
+  it('perishable usage above recorded inbound goes to the latest unexpired lot, no 재고부족', async () => {
+    const svc: any = new FakeSheets({
+      원료입고: [
+        ['2026-09-10', 'R103', '전란', 'EGG-0910', 5, 'kg', '', '2026-09-17', 5],
+        ['2026-09-20', 'R103', '전란', 'EGG-0920', 5, 'kg', '', '2026-09-27', 5],
+      ],
+      BOM마스터: [['P1', '빵', 'R103', '전란', 1, 'kg']],
+      생산실적: [['2026-09-12', 'P1', '빵', 4, '260912'], ['2026-09-25', 'P1', '빵', 12, '260925']],
+      로트매칭: [], 일별수불부: [],
+    });
+    const res = await svc.rebuildStockRange('2026-09-01', '2026-09-30');
+    expect(res.negativeItems).toEqual([]);
+    const lm = svc.sheets['로트매칭'].filter((r: any[]) => r.length && String(r[0]).includes('2026-09-25'));
+    expect(lm.some((r: any[]) => /^(N\/A|재고부족)/.test(String(r[5])))).toBe(false);
+    expect(lm.every((r: any[]) => r[5] === 'EGG-0920' || String(r[5]).startsWith('기존재고-'))).toBe(true);
+  });
+});

@@ -136,7 +136,7 @@ describe('대량 매입 품목 기준일 재고', () => {
 });
 
 describe('기초재고 보정', () => {
-  it('입고가 부족한 품목은 기초재고보정 LOT로 채워 기간 중 마이너스가 없다', async () => {
+  it('입고가 부족한 품목은 기존재고 LOT로 채워 기간 중 마이너스가 없다', async () => {
     const svc: any = new FakeSheets({
       원료입고: [
         ['2026-10-10', 'R051', '분당', 'OCT10', 50, 'kg', '', '2027-10-10', 50],
@@ -150,7 +150,8 @@ describe('기초재고 보정', () => {
     expect(res.negativeItems).toEqual([]);
     expect(res.syntheticOpeningItems.sort()).toEqual(['R051', 'R104']);
     const lm = svc.sheets['로트매칭'].filter((r: any[]) => r.length);
-    expect(lm.some((r: any[]) => r[5] === '기초재고보정-R104')).toBe(true);
+    expect(lm.some((r: any[]) => r[5] === '기존재고-R104')).toBe(true);
+    expect(lm.some((r: any[]) => String(r[5]).includes('기초재고보정'))).toBe(false);
     expect(lm.some((r: any[]) => String(r[5]).startsWith('N/A') || String(r[5]).startsWith('재고부족'))).toBe(false);
     const r051 = svc.sheets['일별수불부'].filter((r: any[]) => r.length && r[1] === 'R051');
     for (const r of r051) expect(r[6]).toBeGreaterThanOrEqual(-1e-9);

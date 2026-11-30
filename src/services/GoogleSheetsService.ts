@@ -133,14 +133,30 @@ export function applyMaterialAlias(rows: any[][] | undefined): any[][] | undefin
   });
 }
 // ★ v3.10.6: 기초재고가 모자랄 때 가짜 LOT를 만들지 않고, 기준일 이전 마지막 실제 LOT(소비기한 유효)에 더한다.
-//   그런 LOT가 없을 때만 false → 호출 쪽에서 '기초재고보정' LOT로 처리
+//   그런 LOT가 없을 때만 false → 호출 쪽에서 '기존재고' LOT로 처리
+// 실제 LOT로 채울 수 없는 기초재고: '기존재고-코드' LOT (입고일 = 기준일 전날, 소비기한 = 그 원료의 평소 소비기한으로 환산)
+export const OPENING_LOT_PREFIX = '기존재고-';
+export function openingStockRow(rows: any[][], code: string, name: string, unit: string, qty: number, baseline: string): any[] {
+  const spans: number[] = [];
+  for (const r of rows) {
+    if (r?.[1]?.toString().trim() !== code) continue;
+    const d = normDate(r[0]); const e = normDate(r[7]);
+    if (d && e && e > d) spans.push(dayDiff(e, d));
+  }
+  spans.sort((a, b) => a - b);
+  const shelf = spans.length ? spans[Math.floor(spans.length / 2)] : 365;
+  const inDate = new Date(Date.parse(baseline) - 86400000).toISOString().slice(0, 10);
+  const exp = new Date(Date.parse(inDate) + shelf * 86400000).toISOString().slice(0, 10);
+  return [inDate, code, name, `${OPENING_LOT_PREFIX}${code}`, qty, unit, '기존재고', exp, qty];
+}
+
 export function bumpRealOpeningLot(rows: any[][], code: string, add: number, baseline: string): boolean {
   let best = -1;
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i];
     if (r?.[1]?.toString().trim() !== code) continue;
     const lot = r[3]?.toString() || '';
-    if (!lot || lot.startsWith('기초재고보정-')) continue;
+    if (!lot || lot.startsWith(OPENING_LOT_PREFIX)) continue;
     const d = normDate(r[0]); const exp = normDate(r[7]);
     if (!d || d >= baseline) continue;
     if (exp && exp < baseline) continue;
@@ -184,14 +200,14 @@ export function buildBaselineLotPool(inboundRows: any[][], baseline: string, ope
     // ★ v3.9.3: 기준일 재고를 지정하면(다음 입고 전까지 실제 사용량 등) 가장 최근 입고 LOT부터 채운다
     const want = openingOverride?.[code];
     if (want !== undefined) {
-      // 기초재고보정 LOT는 항상 전량 먼저 반영, 나머지를 실제 LOT(최근 입고순)에 채운다
+      // 기존재고 LOT는 항상 전량 먼저 반영, 나머지를 실제 LOT(최근 입고순)에 채운다
       let left = want;
       for (const l of lots) {
-        if (!l.lot.startsWith('기초재고보정-')) continue;
+        if (!l.lot.startsWith(OPENING_LOT_PREFIX)) continue;
         l.remaining = l.qty;
         left -= l.qty;
       }
-      const pre = lots.filter(l => !l.lot.startsWith('기초재고보정-') && l.inboundDate && l.inboundDate < baseline && !(l.expiry && l.expiry < baseline))
+      const pre = lots.filter(l => !l.lot.startsWith(OPENING_LOT_PREFIX) && l.inboundDate && l.inboundDate < baseline && !(l.expiry && l.expiry < baseline))
         .sort((a, b) => b.inboundDate.localeCompare(a.inboundDate));
       for (const l of pre) {
         const take = Math.min(l.qty, Math.max(0, left));
@@ -1835,10 +1851,10 @@ export class GoogleSheetsService {
         const est = pre.reduce((a, l) => a + l.remaining, 0);
         if (need <= est + 0.0001) continue;
         openingOverride[code] = need;
-        // 실제 매입량(최근 1년)으로도 모자라면 '기초재고보정' LOT를 만들어 채운다 (인위 보정, LOT명으로 구분)
+        // 실제 매입량(최근 1년)으로도 모자라면 '기존재고' LOT로 채운다 (인위 보정, LOT명으로 구분)
         const purchased = pre.filter(l => !(l.expiry && l.expiry < baseline)).reduce((a, l) => a + l.qty, 0);
         const extra = Math.round((need - purchased) * 10000) / 10000;
-        if (extra > 0.0001) extraRows.push(['2025-12-01', code, nameOf[code] || code, `기초재고보정-${code}`, extra, unitOf[code] || 'kg', '수불보정', '', extra]);
+        if (extra > 0.0001) extraRows.push(openingStockRow(inboundForPlan, code, nameOf[code] || code, unitOf[code] || 'kg', extra, baseline));
       }
       {
         const aug = [...inboundForPlan];
@@ -1849,7 +1865,7 @@ export class GoogleSheetsService {
         inboundAug = aug;
       }
 
-      // 2차 계산(쓰기 없음): 소비기한 만료 등으로 여전히 LOT를 못 찾는 사용량은 기초재고보정 LOT에 더한다
+      // 2차 계산(쓰기 없음): 소비기한 만료 등으로 여전히 LOT를 못 찾는 사용량은 기존재고 LOT에 더한다
       //   (만료된 LOT를 생산일보에 찍지 않으면서 '재고부족' 줄이 남지 않게)
       for (let pass = 0; pass < 4; pass++) {
       const dry2 = await this.rebuildLotMatchingForDates(dates, inboundAug, { dryRun: true, openingOverride, baseline, openLots });
@@ -1863,10 +1879,10 @@ export class GoogleSheetsService {
         const aug = [...inboundAug];
         for (const [code, q] of Object.entries(short)) {
           const add = Math.ceil(q * 10000) / 10000 + 0.001;
-          const idx = aug.findIndex(r => r[3] === `기초재고보정-${code}`);
+          const idx = aug.findIndex(r => r[3] === `${OPENING_LOT_PREFIX}${code}`);
           if (idx >= 0) { const r = [...aug[idx]]; r[4] = (parseFloat(r[4]) || 0) + add; r[8] = r[4]; aug[idx] = r; }
           else if (pass < 2 && bumpRealOpeningLot(aug, code, add, baseline)) { if (!bumpedLots.includes(code)) bumpedLots.push(code); }
-          else { aug.push(['2025-12-01', code, nameOf[code] || code, `기초재고보정-${code}`, add, unitOf[code] || 'kg', '수불보정', '', add]); syntheticLots.push(code); }
+          else { aug.push(openingStockRow(aug, code, nameOf[code] || code, unitOf[code] || 'kg', add, baseline)); syntheticLots.push(code); }
           const pre = (basePool[code] || []).filter(l => l.inboundDate < baseline).reduce((a, l) => a + l.remaining, 0);
           openingOverride[code] = (openingOverride[code] ?? pre) + add;
         }

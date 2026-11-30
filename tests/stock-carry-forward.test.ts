@@ -270,3 +270,13 @@ describe('v3.10.8 입고 즉시 사용(두부)', () => {
     expect(svc.sheets['일별수불부'].some((r: any[]) => r[1] === 'R023')).toBe(false);
   });
 });
+
+describe('v3.10.9 STADJ 제외', () => {
+  it('drops stock-adjustment rows from inbound', () => {
+    const out = applyMaterialAlias([
+      ['2020-01-01', 'R104', '유기농통밀(사조)', 'STADJ-20260917-921019', 500, 'kg', '', '', 500],
+      ['2026-09-01', 'R104', '유기농통밀(사조)', '20260901-R104-001', 100, 'kg', '', '2027-09-01', 100],
+    ])!;
+    expect(out.length).toBe(1); expect(out[0][3]).toBe('20260901-R104-001');
+  });
+});

@@ -128,9 +128,11 @@ export const DIRECT_USE_CODES = new Set<string>(['R023']);  // 두부
 export const MATERIAL_ALIAS: Record<string, string> = {
   R76: 'R102',   // 유기농강력(터키) — BOM은 R102 '유기농강력(터키) R76', 입고는 대부분 R76
 };
+// 재고조정(STADJ-) 행은 실제 입고 LOT가 아니므로 LOT 배정·수불에서 뺀다
+export const isAdjustmentLot = (lot: any) => /^STADJ-/i.test(String(lot ?? '').trim());
 export function applyMaterialAlias(rows: any[][] | undefined): any[][] | undefined {
   if (!rows) return rows;
-  return rows.map(r => {
+  return rows.filter(r => !isAdjustmentLot(r?.[3])).map(r => {
     const code = r?.[1]?.toString().trim();
     return code && MATERIAL_ALIAS[code] ? [r[0], MATERIAL_ALIAS[code], ...r.slice(2)] : r;
   });

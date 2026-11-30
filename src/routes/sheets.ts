@@ -678,7 +678,7 @@ sheets.post('/rebuild-stock-range', async (c) => {
       SELECT i.inbound_date, i.item_code, COALESCE(m.item_name, i.item_code) AS item_name, i.lot_number,
              i.origin_qty, COALESCE(m.unit, 'kg') AS unit, i.supplier, i.expiry_date, i.remain_qty
       FROM inbound i LEFT JOIN master m ON m.item_code = i.item_code
-      WHERE i.quality_status = '합격' AND i.item_code LIKE 'R%' AND i.origin_qty > 0
+      WHERE i.quality_status = '합격' AND i.item_code LIKE 'R%' AND i.origin_qty > 0 AND i.lot_number NOT LIKE 'STADJ%'
       ORDER BY i.inbound_date, i.lot_number
     `).all<any>();
     const inboundRows = (inb.results || []).map((r: any) => [r.inbound_date, r.item_code, r.item_name, r.lot_number, r.origin_qty, r.unit, r.supplier || '', r.expiry_date || '', r.remain_qty]);

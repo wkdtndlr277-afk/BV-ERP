@@ -217,3 +217,21 @@ describe('개봉 LOT 우선 배정', () => {
     expect(lm.find((r: any[]) => String(r[0]).includes('10-09'))[5]).toBe('EARLY');    // 사용완료 후 → FEFO
   });
 });
+
+import { applyMaterialAlias, bumpRealOpeningLot } from '../src/services/GoogleSheetsService';
+describe('v3.10.6 real-lot opening', () => {
+  it('aliases R76 inbound to R102 keeping LOT number', () => {
+    const out = applyMaterialAlias([['2026-10-01', 'R76', '유기농강력(터키)', '20261001-R76-001', 100, 'kg', 's', '2027-10-01', 100]])!;
+    expect(out[0][1]).toBe('R102'); expect(out[0][3]).toBe('20261001-R76-001');
+  });
+  it('bumps latest valid pre-baseline real lot, skips expired and synthetic', () => {
+    const rows: any[][] = [
+      ['2026-06-01', 'R1', 'x', 'L-OLD', 10, 'kg', '', '2027-01-01', 10],
+      ['2026-08-01', 'R1', 'x', 'L-EXP', 10, 'kg', '', '2026-08-20', 10],
+      ['2026-09-05', 'R1', 'x', 'L-NEW', 10, 'kg', '', '2027-01-01', 10],
+    ];
+    expect(bumpRealOpeningLot(rows, 'R1', 5, '2026-09-01')).toBe(true);
+    expect(rows[0][4]).toBe(15); expect(rows[1][4]).toBe(10); expect(rows[2][4]).toBe(10);
+    expect(bumpRealOpeningLot(rows, 'R2', 5, '2026-09-01')).toBe(false);
+  });
+});

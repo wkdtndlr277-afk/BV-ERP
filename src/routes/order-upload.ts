@@ -3,7 +3,7 @@
 // v3.5.19: Google Sheets SSOT + D1 특수문자 이스케이프 최적화
 import { Hono } from 'hono';
 import { GoogleSheetsService } from '../services/GoogleSheetsService';
-import { autoUpdateStockForDay } from './site-forms';
+import { autoUpdateStockForDay, getLockedDay } from './site-forms';
 
 type Bindings = {
   DB: D1Database;
@@ -1438,6 +1438,11 @@ orderUpload.post('/complete-production', async (c) => {
       return c.json({ success: false, error: '생산일, LOT번호, 품목 정보가 필요합니다' }, 400);
     }
     
+    {   // ★ v3.12.1: 확정된 날짜에는 생산완료 등록으로 생산실적·로트매칭이 추가되지 않도록 막는다 (쓰기 전에 확인)
+      const lk = await getLockedDay(c.env.DB, String(production_date).replace(/^'/, '').slice(0, 10));
+      if (lk) return c.json({ success: false, error: `${production_date} 은(는) ${lk.locked_by}님이 확정한 날짜입니다. 생산을 추가·수정하려면 '일마감 확정'에서 먼저 확정을 해제하세요.` }, 409);
+    }
+    
     const service = getSheetService(c);
     if (!service) {
       return c.json({ success: false, error: '구글 시트 인증 정보 없음' }, 400);
@@ -1684,6 +1689,11 @@ orderUpload.post('/convert-to-production', async (c) => {
     const { order_date, production_date } = body;
     const orderDate = order_date || new Date().toISOString().split('T')[0];
     const prodDate = production_date || orderDate;
+    
+    {   // ★ v3.12.1: 확정된 날짜에는 생산 등록 불가
+      const lk = await getLockedDay(c.env.DB, String(prodDate).replace(/^'/, '').slice(0, 10));
+      if (lk) return c.json({ success: false, error: `${prodDate} 은(는) ${lk.locked_by}님이 확정한 날짜입니다. 생산을 추가·수정하려면 '일마감 확정'에서 먼저 확정을 해제하세요.` }, 409);
+    }
     
     const service = getSheetService(c);
     if (!service) {

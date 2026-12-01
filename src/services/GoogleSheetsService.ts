@@ -139,6 +139,11 @@ export function applyMaterialAlias(rows: any[][] | undefined): any[][] | undefin
 //   그런 LOT가 없을 때만 false → 호출 쪽에서 '기존재고' LOT로 처리
 // 실제 LOT로 채울 수 없는 기초재고: '기존재고-코드' LOT (입고일 = 기준일 전날, 소비기한 = 그 원료의 평소 소비기한으로 환산)
 export const OPENING_LOT_PREFIX = '기존재고-';
+
+// ★ v3.10.9: 바코드 '재고 정정/직접 설정'이 만드는 조정 LOT(STADJ·PADJ·BADJ)는 실제 입고 LOT가 아니다
+//   (입고일 2020-01-01, 소비기한 없음). 생산일보 원료 LOT에 찍히면 추적성이 깨지므로 LOT 배정 대상에서 제외한다.
+export const isAdjustmentLot = (lot: any): boolean => /^(STADJ|PADJ|BADJ)/i.test((lot ?? '').toString().trim());
+
 export function openingStockRow(rows: any[][], code: string, name: string, unit: string, qty: number, baseline: string): any[] {
   const spans: number[] = [];
   for (const r of rows) {
@@ -159,7 +164,7 @@ export function bumpRealOpeningLot(rows: any[][], code: string, add: number, bas
     const r = rows[i];
     if (r?.[1]?.toString().trim() !== code) continue;
     const lot = r[3]?.toString() || '';
-    if (!lot || lot.startsWith(OPENING_LOT_PREFIX)) continue;
+    if (!lot || lot.startsWith(OPENING_LOT_PREFIX) || isAdjustmentLot(lot)) continue;
     const d = normDate(r[0]); const exp = normDate(r[7]);
     if (!d || d >= baseline) continue;
     if (exp && exp < baseline) continue;
@@ -178,7 +183,7 @@ export function buildBaselineLotPool(inboundRows: any[][], baseline: string, ope
   for (const row of inboundRows) {
     const code = row[1]?.toString().trim() || '';
     const qty = parseFloat(row[4]?.toString() || '0') || 0;
-    if (!code || qty <= 0) continue;
+    if (!code || qty <= 0 || isAdjustmentLot(row[3])) continue;   // v3.10.9: 재고조정 LOT 제외
     (byCode[code] ||= []).push({
       lot: row[3]?.toString() || '',
       expiry: normDate(row[7]),

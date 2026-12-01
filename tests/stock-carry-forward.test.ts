@@ -46,7 +46,7 @@ describe('기준일 LOT 풀', () => {
     const pool = buildBaselineLotPool(inbound, '2026-10-01')['R1'];
     const by = Object.fromEntries(pool.map(l => [l.lot, l.remaining]));
     expect(by.APR).toBe(0);
-    expect(by.STADJ).toBe(0);
+    expect(by.STADJ).toBeUndefined();   // v3.10.9: 재고조정 LOT는 풀에서 아예 제외
     expect(by.SEP24).toBeGreaterThan(0);
     expect(by.SEP24).toBeLessThan(70);
     expect(by.OCT08).toBe(70);
@@ -268,5 +268,45 @@ describe('v3.10.8 입고 즉시 사용(두부)', () => {
     const lm = svc.sheets['로트매칭'].filter((r: any[]) => r.length && r[2] === 'R023');
     expect(lm.length).toBe(1); expect(lm[0][5]).toBe('TOFU-0820'); expect(lm[0][6]).toBe('입고즉시사용');
     expect(svc.sheets['일별수불부'].some((r: any[]) => r[1] === 'R023')).toBe(false);
+  });
+});
+
+describe('재고조정 LOT(STADJ) 제외 — v3.10.9', () => {
+  const build = (extra: any[][]) => new FakeSheets({
+    원료입고: [
+      ['2026-08-20', 'R104', '유기농통밀(사조)', 'REAL0820', 10, 'kg', '', '2027-02-20', 10],
+      ...extra,
+    ],
+    BOM마스터: [['P1', '빵', 'R104', '유기농통밀(사조)', 10, 'kg']],
+    생산실적: [['2026-09-02', 'P1', '빵', 2.5, '260902']],   // 사용량 25kg > 기록된 실제 LOT 10kg
+    로트매칭: [],
+    일별수불부: [],
+  }) as any;
+
+  it('소비기한 없는 STADJ LOT가 있어도 생산일보 LOT에 찍히지 않는다', async () => {
+    const svc = build([['2020-01-01', 'R104', '유기농통밀(사조)', 'STADJ-20260917-921019', 25, 'kg', '', '', 25]]);
+    await svc.rebuildStockRange('2026-09-01', '2026-09-30');
+    const lm = svc.sheets['로트매칭'].filter((r: any[]) => r.length);
+    expect(lm.length).toBeGreaterThan(0);
+    expect(lm.some((r: any[]) => /^(STADJ|PADJ|BADJ)/.test(String(r[5])))).toBe(false);
+    expect(lm.every((r: any[]) => r[5] === 'REAL0820')).toBe(true);
+    expect(lm.some((r: any[]) => String(r[5]).startsWith('N/A') || String(r[5]).startsWith('재고부족'))).toBe(false);
+    const daily = svc.sheets['일별수불부'].filter((r: any[]) => r.length && r[1] === 'R104');
+    for (const r of daily) expect(r[6]).toBeGreaterThanOrEqual(-1e-9);
+  });
+
+  it('실제 LOT가 전혀 없고 STADJ만 있으면 STADJ 대신 기존재고 LOT로 채운다', async () => {
+    const svc: any = new FakeSheets({
+      원료입고: [['2020-01-01', 'R104', '유기농통밀(사조)', 'STADJ-20260917-921019', 25, 'kg', '', '', 25]],
+      BOM마스터: [['P1', '빵', 'R104', '유기농통밀(사조)', 10, 'kg']],
+      생산실적: [['2026-09-02', 'P1', '빵', 2.5, '260902']],
+      로트매칭: [],
+      일별수불부: [],
+    });
+    const res = await svc.rebuildStockRange('2026-09-01', '2026-09-30');
+    const lm = svc.sheets['로트매칭'].filter((r: any[]) => r.length);
+    expect(lm.some((r: any[]) => /^(STADJ|PADJ|BADJ)/.test(String(r[5])))).toBe(false);
+    expect(lm.some((r: any[]) => r[5] === '기존재고-R104')).toBe(true);
+    expect(res.negativeItems).toEqual([]);
   });
 });

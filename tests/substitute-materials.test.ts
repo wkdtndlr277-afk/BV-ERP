@@ -3,7 +3,7 @@ import {
   GoogleSheetsService, parseSubstituteGroups, buildSubstituteIndex, substituteCodesOf, DEFAULT_SUBSTITUTE_GROUPS,
 } from '../src/services/GoogleSheetsService';
 
-// 메모리 시트로 GoogleSheetsService 의 읽기/쓰기만 대체
+// 메모리 시트로 GoogleSheetsService 의 읽기/쓰기만 메모리로 교체
 class FakeSheets extends (GoogleSheetsService as any) {
   sheets: Record<string, any[][]>;
   constructor(sheets: Record<string, any[][]>) { super('x', 'y'); this.sheets = sheets; }
@@ -41,14 +41,14 @@ async function run(opts: { inbound: any[][]; bomCode: string; bomName: string; e
 }
 const sumBy = (lm: any[][], code: string) => lm.filter(r => r[2] === code).reduce((a, r) => a + Number(r[4]), 0);
 
-describe('대체원료 그룹 설정', () => {
+describe('동일유형원료 그룹 설정', () => {
   it('기본 그룹: 강력은 강력끼리, 통밀은 통밀끼리, 서로 섞이지 않음', () => {
     const idx = buildSubstituteIndex(DEFAULT_SUBSTITUTE_GROUPS);
     expect(substituteCodesOf(idx, 'R104')).toContain('R114');
     expect(substituteCodesOf(idx, 'R104')).not.toContain('R60');
     expect(substituteCodesOf(idx, 'R60')).toContain('R113');
     expect(substituteCodesOf(idx, 'R60')).not.toContain('R114');
-    expect(substituteCodesOf(idx, 'R77')).toEqual([]);          // 박력은 한 종류뿐 → 대체할 원료 없음
+    expect(substituteCodesOf(idx, 'R77')).toEqual([]);          // 박력은 한 종류뿐 → 같은 유형으로 쓸 원료 없음
     expect(substituteCodesOf(idx, 'R999')).toEqual([]);         // 그룹에 없는 원료
   });
   it('유기농 원료는 그룹 맨 뒤 (일반 제품에 유기농이 먼저 쓰이지 않게)', () => {
@@ -64,15 +64,15 @@ describe('대체원료 그룹 설정', () => {
   });
 });
 
-describe('대체원료 차감 (로트매칭·수불부)', () => {
-  it('BOM 원료 재고가 없으면 같은 그룹 원료 LOT에서 차감하고, 일보에 실제 원료·LOT와 [대체] 표시', async () => {
+describe('동일유형원료 차감 (로트매칭·수불부)', () => {
+  it('BOM 원료 재고가 없으면 같은 그룹 원료 LOT에서 차감하고, 일보에 실제 원료·LOT와 [동일유형] 표시', async () => {
     const { lm, daily, res } = await run({
       inbound: [inb('R114', '통밀(사조)', 'LOT114', 50, '2026-08-20')],
       bomCode: 'R104', bomName: '유기농통밀(사조)',
     });
     expect(lm.length).toBeGreaterThan(0);
     expect(lm.every(r => r[2] === 'R114' && r[5] === 'LOT114')).toBe(true);
-    expect(lm.every(r => String(r[3]).startsWith('[대체:R104]통밀(사조)'))).toBe(true);
+    expect(lm.every(r => String(r[3]).startsWith('[동일유형:R104]통밀(사조)'))).toBe(true);
     expect(sumBy(lm, 'R114')).toBeCloseTo(25, 4);
     expect(lm.some(r => /^(N\/A|재고부족|기존재고-)/.test(String(r[5])))).toBe(false);
     expect(res.syntheticOpeningItems).toEqual([]);                // 가짜 기존재고 LOT 없음
@@ -85,7 +85,7 @@ describe('대체원료 차감 (로트매칭·수불부)', () => {
     expect(daily.some(r => r[1] === 'R104')).toBe(false);
   });
 
-  it('BOM 원료 LOT를 먼저 쓰고 모자란 만큼만 대체한다', async () => {
+  it('BOM 원료 LOT를 먼저 쓰고 모자란 만큼만 동일유형 원료를 쓴다', async () => {
     const { lm, res } = await run({
       inbound: [
         inb('R104', '유기농통밀(사조)', 'REAL104', 10, '2026-08-25'),
@@ -96,15 +96,15 @@ describe('대체원료 차감 (로트매칭·수불부)', () => {
     const own = lm.filter(r => r[2] === 'R104');
     const sub = lm.filter(r => r[2] === 'R114');
     expect(own.length).toBeGreaterThan(0);
-    expect(own.every(r => r[5] === 'REAL104' && !String(r[3]).startsWith('[대체'))).toBe(true);
+    expect(own.every(r => r[5] === 'REAL104' && !String(r[3]).startsWith('[동일유형'))).toBe(true);
     expect(sub.length).toBeGreaterThan(0);
-    expect(sub.every(r => r[5] === 'LOT114' && String(r[3]).startsWith('[대체:R104]'))).toBe(true);
+    expect(sub.every(r => r[5] === 'LOT114' && String(r[3]).startsWith('[동일유형:R104]'))).toBe(true);
     expect(sumBy(lm, 'R104') + sumBy(lm, 'R114')).toBeCloseTo(25, 4);
     expect(lm.some(r => /^(N\/A|재고부족|기존재고-)/.test(String(r[5])))).toBe(false);
     expect(res.negativeItems).toEqual([]);
   });
 
-  it('기준일 추정재고가 0이어도 대체 원료의 실제 입고가 있으면 가짜 기존재고 LOT를 만들지 않는다', async () => {
+  it('기준일 추정재고가 0이어도 동일유형 원료의 실제 입고가 있으면 가짜 기존재고 LOT를 만들지 않는다', async () => {
     // R114 는 3개월 전에 50kg 입고(소비기한은 유효) → 입고주기 추정으로는 기준일 재고 0.
     // 그룹 합산으로 계산해야 R104 부족분을 R114 실제 LOT로 메운다 (원료별로 따로 보면 '기존재고-R104' 가 생김)
     const { lm, res } = await run({
@@ -118,7 +118,7 @@ describe('대체원료 차감 (로트매칭·수불부)', () => {
     expect(res.negativeItems).toEqual([]);
   });
 
-  it('다른 종류 원료는 대체하지 않는다 (강력 BOM에 통밀 LOT 사용 금지)', async () => {
+  it('다른 종류 원료는 동일유형으로 쓰지 않는다 (강력 BOM에 통밀 LOT 사용 금지)', async () => {
     const { lm } = await run({
       inbound: [inb('R114', '통밀(사조)', 'LOT114', 50, '2026-08-20')],
       bomCode: 'R60', bomName: '강력(사조)',
@@ -127,7 +127,7 @@ describe('대체원료 차감 (로트매칭·수불부)', () => {
     expect(lm.every(r => r[2] === 'R60')).toBe(true);
   });
 
-  it('박력 BOM은 강력 LOT로 대체되지 않는다', async () => {
+  it('박력 BOM은 강력 LOT로 쓰이지 않는다', async () => {
     const { lm } = await run({
       inbound: [inb('R60', '강력(사조)', 'LOT60', 50, '2026-08-20')],
       bomCode: 'R77', bomName: '유기농박력(터키)',
@@ -135,7 +135,7 @@ describe('대체원료 차감 (로트매칭·수불부)', () => {
     expect(lm.some(r => r[5] === 'LOT60')).toBe(false);
   });
 
-  it('소비기한이 지난 대체 LOT는 쓰지 않는다', async () => {
+  it('소비기한이 지난 동일유형 LOT는 쓰지 않는다', async () => {
     const { lm } = await run({
       inbound: [inb('R114', '통밀(사조)', 'EXP114', 50, '2026-08-20', '2026-08-31')],
       bomCode: 'R104', bomName: '유기농통밀(사조)',
@@ -143,16 +143,16 @@ describe('대체원료 차감 (로트매칭·수불부)', () => {
     expect(lm.some(r => r[5] === 'EXP114')).toBe(false);
   });
 
-  it("'대체원료' 시트가 있으면 시트 그룹을 쓴다 (기본 그룹은 무시)", async () => {
+  it("'동일유형원료' 시트가 있으면 시트 그룹을 쓴다 (기본 그룹은 무시)", async () => {
     // 시트 그룹: 전분(R201, R202). 기본 통밀 그룹은 적용되지 않는다.
-    const extra = { 대체원료: [['전분', 'R201', 1], ['전분', 'R202', 2]] };
+    const extra = { 동일유형원료: [['전분', 'R201', 1], ['전분', 'R202', 2]] };
     const a = await run({
       inbound: [inb('R202', '감자전분B', 'LOT202', 50, '2026-08-20')],
       bomCode: 'R201', bomName: '감자전분A', extra,
     });
     expect(a.lm.length).toBeGreaterThan(0);
     expect(a.lm.every(r => r[2] === 'R202' && r[5] === 'LOT202')).toBe(true);
-    expect(a.lm.every(r => String(r[3]).startsWith('[대체:R201]'))).toBe(true);
+    expect(a.lm.every(r => String(r[3]).startsWith('[동일유형:R201]'))).toBe(true);
 
     const b = await run({
       inbound: [inb('R114', '통밀(사조)', 'LOT114', 50, '2026-08-20')],

@@ -136,11 +136,11 @@ export function applyMaterialAlias(rows: any[][] | undefined): any[][] | undefin
   });
 }
 
-// ★ v3.11.0: 대체원료 그룹 — BOM에 등록된 원료의 LOT 재고가 모자랄 때, 같은 그룹의 다른 원료 LOT에서 차감한다.
+// ★ v3.11.0: 동일유형원료 그룹 — BOM에 등록된 원료의 LOT 재고가 모자랄 때, 같은 그룹의 다른 원료 LOT에서 차감한다.
 //   (같은 종류 밀가루가 거래처·등록코드별로 따로 입고되는 경우: 강력은 강력끼리, 박력은 박력끼리, 통밀은 통밀끼리)
 //   - 그룹은 사용자가 승인한 것만 쓴다 (이름이 같다고 자동으로 묶지 않음 — 유기농/원산지/규격 확인 필요)
 //   - 우선순위: BOM 원료 → 그룹에 적은 순서. 그룹 안에서 앞에 쓴 원료부터 먼저 쓴다
-//   - 구글시트 '대체원료' 탭(A:그룹명, B:원료코드, C:우선순위[선택])이 있으면 그것을, 없으면 아래 기본값을 쓴다
+//   - 구글시트 '동일유형원료' 탭(A:그룹명, B:원료코드, C:우선순위[선택])이 있으면 그것을, 없으면 아래 기본값을 쓴다
 export type SubstituteGroup = { name: string; codes: string[] };
 export const DEFAULT_SUBSTITUTE_GROUPS: SubstituteGroup[] = [
   // 일반 원료를 앞에, 유기농 원료는 뒤에 둔다 (일반 제품에 유기농이 먼저 쓰이지 않게)
@@ -152,7 +152,7 @@ const normMatCode = (c: any): string => {
   const t = (c ?? '').toString().trim();
   return MATERIAL_ALIAS[t] || t;
 };
-/** '대체원료' 시트 행(A:그룹명, B:원료코드, C:우선순위[선택]) → 그룹 목록. 우선순위가 같거나 비어 있으면 입력 순서 */
+/** '동일유형원료' 시트 행(A:그룹명, B:원료코드, C:우선순위[선택]) → 그룹 목록. 우선순위가 같거나 비어 있으면 입력 순서 */
 export function parseSubstituteGroups(rows: any[][] | undefined): SubstituteGroup[] {
   const byName = new Map<string, Array<{ code: string; pri: number; idx: number }>>();
   (rows || []).forEach((r, idx) => {
@@ -175,7 +175,7 @@ export function buildSubstituteIndex(groups: SubstituteGroup[]): SubstituteIndex
   const codesOf: Record<string, string[]> = {};
   for (const g of groups) {
     const codes = [...new Set(g.codes.map(normMatCode).filter(Boolean))];
-    if (codes.length < 2) continue;                 // 원료가 하나뿐인 그룹은 대체할 것이 없음
+    if (codes.length < 2) continue;                 // 원료가 하나뿐인 그룹은 같은 유형으로 쓸 원료가 없음
     codesOf[g.name] = codes;
     for (const c of codes) if (!groupOf[c]) groupOf[c] = g.name;   // 한 원료는 한 그룹에만
   }
@@ -355,16 +355,16 @@ export class GoogleSheetsService {
   }
 
   // ★★★ 수식 읽기 (valueRenderOption=FORMULA) ★★★
-  // ★ v3.11.0: 대체원료 그룹 로드 ('대체원료' 탭 우선, 없거나 읽기 실패 시 기본값). 인스턴스 안에서 한 번만 읽는다.
+  // ★ v3.11.0: 동일유형원료 그룹 로드 ('동일유형원료' 탭 우선, 없거나 읽기 실패 시 기본값). 인스턴스 안에서 한 번만 읽는다.
   private substGroupsCache?: SubstituteGroup[];
   async getSubstituteGroups(): Promise<SubstituteGroup[]> {
     if (this.substGroupsCache) return this.substGroupsCache;
     let groups = DEFAULT_SUBSTITUTE_GROUPS;
     try {
-      const parsed = parseSubstituteGroups(await this.readSheet('대체원료', 'A2:C'));
+      const parsed = parseSubstituteGroups(await this.readSheet('동일유형원료', 'A2:C'));
       if (parsed.length) groups = parsed;
     } catch (e: any) {
-      console.warn('[대체원료] 시트 읽기 실패 → 기본 그룹 사용:', e?.message || e);
+      console.warn('[동일유형원료] 시트 읽기 실패 → 기본 그룹 사용:', e?.message || e);
     }
     return (this.substGroupsCache = groups);
   }
@@ -1625,8 +1625,8 @@ export class GoogleSheetsService {
       return best;
     };
 
-    // ★ v3.11.0: 대체원료 — BOM 원료 LOT로 모자란 양을 같은 그룹 원료의 LOT(소비기한 유효)에서 우선순위 순으로 차감.
-    //   로트매칭 행에는 '실제로 쓴' 원료코드·원료명·LOT를 적고, 원료명 앞에 [대체:BOM코드]를 붙여 대체 사용을 표시한다.
+    // ★ v3.11.0: 동일유형원료 — BOM 원료 LOT로 모자란 양을 같은 그룹 원료의 LOT(소비기한 유효)에서 우선순위 순으로 차감.
+    //   로트매칭 행에는 '실제로 쓴' 원료코드·원료명·LOT를 적고, 원료명 앞에 [동일유형:BOM코드]를 붙여 동일유형 사용을 표시한다.
     //   (수불부는 로트매칭의 원료코드별 합계로 만들어지므로 실제 쓴 원료에서 차감된다)
     const subIdx = buildSubstituteIndex(await this.getSubstituteGroups());
     const nameByCode: Record<string, string> = {};
@@ -1804,7 +1804,7 @@ export class GoogleSheetsService {
               // ★ v3.11.0: 이 원료 LOT가 모자라면 같은 그룹 원료 LOT에서 차감
               {
                 const sub = fillFromSubstitutes(sfCode, remainingUsage, cleanDate, productLot,
-                  (sc, sn) => `[${item.materialCode}][대체:${sfCode}]${sn}`);
+                  (sc, sn) => `[${item.materialCode}][동일유형:${sfCode}]${sn}`);
                 if (sub.rows.length) { newRows.push(...sub.rows); dateRowCount += sub.rows.length; }
                 remainingUsage = sub.remaining;
               }
@@ -1895,7 +1895,7 @@ export class GoogleSheetsService {
           // ★ v3.11.0: 이 원료 LOT가 모자라면 같은 그룹 원료 LOT에서 차감 (일보에는 실제 쓴 원료·LOT 표기)
           {
             const sub = fillFromSubstitutes(mCode, remainingUsage, cleanDate, productLot,
-              (sc, sn) => `[대체:${mCode}]${sn}`);
+              (sc, sn) => `[동일유형:${mCode}]${sn}`);
             if (sub.rows.length) { newRows.push(...sub.rows); dateRowCount += sub.rows.length; }
             remainingUsage = sub.remaining;
           }
@@ -1988,7 +1988,7 @@ export class GoogleSheetsService {
       const dry = await this.rebuildLotMatchingForDates(dates, inboundForPlan, { dryRun: true, baseline, openLots });
       const basePool = buildBaselineLotPool(inboundForPlan, baseline);
       // 품목별 일자별 (입고 − 사용) → 기간 중 최저 누적치가 0 아래로 내려가지 않도록 기준일 재고를 정한다
-      // ★ v3.11.0: 대체원료 그룹은 합쳐서 계산한다 (그룹 안에서 서로 대신 쓰므로, 원료별로 따로 보면 부족분이 부풀려짐)
+      // ★ v3.11.0: 동일유형원료 그룹은 합쳐서 계산한다 (그룹 안에서 서로 대신 쓰므로, 원료별로 따로 보면 부족분이 부풀려짐)
       //   그룹이 아닌 원료는 그룹키 = 원료코드 → 이전과 완전히 같은 계산
       const subIdx = buildSubstituteIndex(await this.getSubstituteGroups());
       const gkey = (code: string) => { const g = subIdx.groupOf[normMatCode(code)]; return g ? `G:${g}` : code; };

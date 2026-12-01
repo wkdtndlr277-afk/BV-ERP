@@ -135,6 +135,59 @@ export function applyMaterialAlias(rows: any[][] | undefined): any[][] | undefin
     return code && MATERIAL_ALIAS[code] ? [r[0], MATERIAL_ALIAS[code], ...r.slice(2)] : r;
   });
 }
+
+// ★ v3.11.0: 대체원료 그룹 — BOM에 등록된 원료의 LOT 재고가 모자랄 때, 같은 그룹의 다른 원료 LOT에서 차감한다.
+//   (같은 종류 밀가루가 거래처·등록코드별로 따로 입고되는 경우: 강력은 강력끼리, 박력은 박력끼리, 통밀은 통밀끼리)
+//   - 그룹은 사용자가 승인한 것만 쓴다 (이름이 같다고 자동으로 묶지 않음 — 유기농/원산지/규격 확인 필요)
+//   - 우선순위: BOM 원료 → 그룹에 적은 순서. 그룹 안에서 앞에 쓴 원료부터 먼저 쓴다
+//   - 구글시트 '대체원료' 탭(A:그룹명, B:원료코드, C:우선순위[선택])이 있으면 그것을, 없으면 아래 기본값을 쓴다
+export type SubstituteGroup = { name: string; codes: string[] };
+export const DEFAULT_SUBSTITUTE_GROUPS: SubstituteGroup[] = [
+  // 일반 원료를 앞에, 유기농 원료는 뒤에 둔다 (일반 제품에 유기농이 먼저 쓰이지 않게)
+  { name: '통밀', codes: ['R114', 'RM211', 'RM1040', 'RM1041', 'R104'] },
+  { name: '강력', codes: ['R60', 'R113', 'RM1042', 'R102'] },
+  { name: '박력', codes: ['R77'] },
+];
+const normMatCode = (c: any): string => {
+  const t = (c ?? '').toString().trim();
+  return MATERIAL_ALIAS[t] || t;
+};
+/** '대체원료' 시트 행(A:그룹명, B:원료코드, C:우선순위[선택]) → 그룹 목록. 우선순위가 같거나 비어 있으면 입력 순서 */
+export function parseSubstituteGroups(rows: any[][] | undefined): SubstituteGroup[] {
+  const byName = new Map<string, Array<{ code: string; pri: number; idx: number }>>();
+  (rows || []).forEach((r, idx) => {
+    const name = (r?.[0] ?? '').toString().trim();
+    const code = normMatCode(r?.[1]);
+    if (!name || !code) return;
+    const p = parseFloat((r?.[2] ?? '').toString());
+    const list = byName.get(name) || [];
+    if (!list.some(x => x.code === code)) list.push({ code, pri: Number.isFinite(p) ? p : 1e6, idx });
+    byName.set(name, list);
+  });
+  return [...byName.entries()].map(([name, list]) => ({
+    name,
+    codes: list.sort((a, b) => a.pri - b.pri || a.idx - b.idx).map(x => x.code),
+  }));
+}
+export type SubstituteIndex = { groupOf: Record<string, string>; codesOf: Record<string, string[]> };
+export function buildSubstituteIndex(groups: SubstituteGroup[]): SubstituteIndex {
+  const groupOf: Record<string, string> = {};
+  const codesOf: Record<string, string[]> = {};
+  for (const g of groups) {
+    const codes = [...new Set(g.codes.map(normMatCode).filter(Boolean))];
+    if (codes.length < 2) continue;                 // 원료가 하나뿐인 그룹은 대체할 것이 없음
+    codesOf[g.name] = codes;
+    for (const c of codes) if (!groupOf[c]) groupOf[c] = g.name;   // 한 원료는 한 그룹에만
+  }
+  return { groupOf, codesOf };
+}
+/** primary 를 뺀 같은 그룹 원료 코드(우선순위 순). 그룹이 없으면 [] */
+export function substituteCodesOf(idx: SubstituteIndex, primary: string): string[] {
+  const p = normMatCode(primary);
+  const g = idx.groupOf[p];
+  return g ? idx.codesOf[g].filter(c => c !== p) : [];
+}
+
 // ★ v3.10.6: 기초재고가 모자랄 때 가짜 LOT를 만들지 않고, 기준일 이전 마지막 실제 LOT(소비기한 유효)에 더한다.
 //   그런 LOT가 없을 때만 false → 호출 쪽에서 '기존재고' LOT로 처리
 // 실제 LOT로 채울 수 없는 기초재고: '기존재고-코드' LOT (입고일 = 기준일 전날, 소비기한 = 그 원료의 평소 소비기한으로 환산)
@@ -302,6 +355,20 @@ export class GoogleSheetsService {
   }
 
   // ★★★ 수식 읽기 (valueRenderOption=FORMULA) ★★★
+  // ★ v3.11.0: 대체원료 그룹 로드 ('대체원료' 탭 우선, 없거나 읽기 실패 시 기본값). 인스턴스 안에서 한 번만 읽는다.
+  private substGroupsCache?: SubstituteGroup[];
+  async getSubstituteGroups(): Promise<SubstituteGroup[]> {
+    if (this.substGroupsCache) return this.substGroupsCache;
+    let groups = DEFAULT_SUBSTITUTE_GROUPS;
+    try {
+      const parsed = parseSubstituteGroups(await this.readSheet('대체원료', 'A2:C'));
+      if (parsed.length) groups = parsed;
+    } catch (e: any) {
+      console.warn('[대체원료] 시트 읽기 실패 → 기본 그룹 사용:', e?.message || e);
+    }
+    return (this.substGroupsCache = groups);
+  }
+
   async readSheetFormulas(sheetName: string, range: string = ''): Promise<any[][]> {
     const token = await this.getToken();
     const fullRange = range ? `${sheetName}!${range}` : sheetName;
@@ -1558,6 +1625,34 @@ export class GoogleSheetsService {
       return best;
     };
 
+    // ★ v3.11.0: 대체원료 — BOM 원료 LOT로 모자란 양을 같은 그룹 원료의 LOT(소비기한 유효)에서 우선순위 순으로 차감.
+    //   로트매칭 행에는 '실제로 쓴' 원료코드·원료명·LOT를 적고, 원료명 앞에 [대체:BOM코드]를 붙여 대체 사용을 표시한다.
+    //   (수불부는 로트매칭의 원료코드별 합계로 만들어지므로 실제 쓴 원료에서 차감된다)
+    const subIdx = buildSubstituteIndex(await this.getSubstituteGroups());
+    const nameByCode: Record<string, string> = {};
+    for (const row of inboundData) {
+      const c = row[1]?.toString().trim() || ''; const n = row[2]?.toString().trim() || '';
+      if (c && n && !nameByCode[c]) nameByCode[c] = n;
+    }
+    const fillFromSubstitutes = (primary: string, remaining: number, d: string, productLot: string, label: (subCode: string, subName: string) => string): { rows: any[][]; remaining: number } => {
+      const rows: any[][] = [];
+      if (remaining <= 0.0005) return { rows, remaining };
+      for (const sub of substituteCodesOf(subIdx, primary)) {
+        if (DIRECT_USE_CODES.has(sub)) continue;
+        for (const lot of orderOpenFirst(inboundByMaterial[sub] || [], sub, d)) {
+          if (remaining <= 0.0005) break;
+          if (lot.remaining <= 0) continue;
+          if (lot.inboundDate && lot.inboundDate > d) continue;   // 생산일 이후 입고 LOT 제외
+          if (lot.expiry && lot.expiry < d) continue;             // 소비기한 지난 LOT 제외
+          const q = Math.min(lot.remaining, remaining);
+          lot.remaining -= q; remaining -= q;
+          rows.push([`'${d}`, productLot, sub, label(sub, nameByCode[sub] || sub), Math.round(q * 10000) / 10000, lot.lot, lot.expiry]);
+        }
+        if (remaining <= 0.0005) break;
+      }
+      return { rows, remaining: remaining <= 0.0005 ? 0 : remaining };
+    };
+
     // ★★★ v3.5.95: 소비기한 만료 LOT 필터링을 위한 기준일 ★★★
     const today = new Date().toISOString().split('T')[0];  // YYYY-MM-DD
     console.log(`[updateLotMatching] 소비기한 검증 기준일: ${today}`);
@@ -1706,6 +1801,13 @@ export class GoogleSheetsService {
                 allExpiredLotsWarnings.push(warningMsg);
               }
               
+              // ★ v3.11.0: 이 원료 LOT가 모자라면 같은 그룹 원료 LOT에서 차감
+              {
+                const sub = fillFromSubstitutes(sfCode, remainingUsage, cleanDate, productLot,
+                  (sc, sn) => `[${item.materialCode}][대체:${sfCode}]${sn}`);
+                if (sub.rows.length) { newRows.push(...sub.rows); dateRowCount += sub.rows.length; }
+                remainingUsage = sub.remaining;
+              }
               // 재고 부족
               const fbSf = remainingUsage > 0.0005 ? latestValidLot(lots, cleanDate) : null;
               if (fbSf) {
@@ -1790,6 +1892,14 @@ export class GoogleSheetsService {
             allExpiredLotsWarnings.push(warningMsg);
           }
           
+          // ★ v3.11.0: 이 원료 LOT가 모자라면 같은 그룹 원료 LOT에서 차감 (일보에는 실제 쓴 원료·LOT 표기)
+          {
+            const sub = fillFromSubstitutes(mCode, remainingUsage, cleanDate, productLot,
+              (sc, sn) => `[대체:${mCode}]${sn}`);
+            if (sub.rows.length) { newRows.push(...sub.rows); dateRowCount += sub.rows.length; }
+            remainingUsage = sub.remaining;
+          }
+
           // 재고 부족 시 로트 없이 기록
           const fb = remainingUsage > 0.0005 ? latestValidLot(lots, cleanDate) : null;
           if (fb) {
@@ -1878,34 +1988,57 @@ export class GoogleSheetsService {
       const dry = await this.rebuildLotMatchingForDates(dates, inboundForPlan, { dryRun: true, baseline, openLots });
       const basePool = buildBaselineLotPool(inboundForPlan, baseline);
       // 품목별 일자별 (입고 − 사용) → 기간 중 최저 누적치가 0 아래로 내려가지 않도록 기준일 재고를 정한다
+      // ★ v3.11.0: 대체원료 그룹은 합쳐서 계산한다 (그룹 안에서 서로 대신 쓰므로, 원료별로 따로 보면 부족분이 부풀려짐)
+      //   그룹이 아닌 원료는 그룹키 = 원료코드 → 이전과 완전히 같은 계산
+      const subIdx = buildSubstituteIndex(await this.getSubstituteGroups());
+      const gkey = (code: string) => { const g = subIdx.groupOf[normMatCode(code)]; return g ? `G:${g}` : code; };
       const delta: Record<string, Record<string, number>> = {};
       const nameOf: Record<string, string> = {};
       const unitOf: Record<string, string> = {};
+      const dryUse: Record<string, number> = {};
       for (const row of inboundForPlan) {
         const code = row[1]?.toString().trim() || ''; const d = normDate(row[0]);
         if (!code) continue;
         nameOf[code] ||= row[2]?.toString() || code; unitOf[code] ||= row[5]?.toString() || 'kg';
-        if (d >= baseline && d <= to) ((delta[code] ||= {})[d] = (delta[code][d] || 0) + (parseFloat(row[4]?.toString() || '0') || 0));
+        if (d >= baseline && d <= to) { const k = gkey(code); ((delta[k] ||= {})[d] = (delta[k][d] || 0) + (parseFloat(row[4]?.toString() || '0') || 0)); }
       }
       for (const r of dry.newRows || []) {
         const code = r[2]?.toString() || ''; const d = normDate(r[0]);
         if (!code || code.startsWith('SF') || String(r[5]).startsWith('재고미관리') || DIRECT_USE_CODES.has(code)) continue;
-        nameOf[code] ||= (r[3]?.toString() || code).replace(/^\[[^\]]*\]/, '');
-        ((delta[code] ||= {})[d] = (delta[code][d] || 0) - (parseFloat(r[4]?.toString() || '0') || 0));
+        nameOf[code] ||= (r[3]?.toString() || code).replace(/^\[[^\]]*\]/, '').replace(/^\[[^\]]*\]/, '');
+        const q = parseFloat(r[4]?.toString() || '0') || 0;
+        const k = gkey(code);
+        ((delta[k] ||= {})[d] = (delta[k][d] || 0) - q);
+        dryUse[code] = (dryUse[code] || 0) + q;
       }
       const extraRows: any[][] = [];
-      for (const [code, byDay] of Object.entries(delta)) {
+      const preOf = (c: string) => (basePool[c] || []).filter(l => l.inboundDate < baseline);
+      for (const [key, byDay] of Object.entries(delta)) {
         let run = 0, minRun = 0;
         for (const d of Object.keys(byDay).sort()) { run += byDay[d]; if (run < minRun) minRun = run; }
         const need = -minRun;
-        const pre = (basePool[code] || []).filter(l => l.inboundDate < baseline);
-        const est = pre.reduce((a, l) => a + l.remaining, 0);
+        const members = key.startsWith('G:') ? (subIdx.codesOf[key.slice(2)] || [key]) : [key];
+        const est = members.reduce((a, c) => a + preOf(c).reduce((s, l) => s + l.remaining, 0), 0);
         if (need <= est + 0.0001) continue;
-        openingOverride[code] = need;
+        // 부족분을 올려 둘 원료: 그룹이면 기준일 이전 실제 LOT(소비기한 유효)가 가장 최근인 원료, 없으면 가장 많이 쓴 원료
+        let target = members[0];
+        if (members.length > 1) {
+          let bestDate = '', bestUse = -1;
+          for (const c of members) {
+            const latest = preOf(c).filter(l => !(l.expiry && l.expiry < baseline) && l.lot && !l.lot.startsWith(OPENING_LOT_PREFIX))
+              .reduce((m, l) => (l.inboundDate > m ? l.inboundDate : m), '');
+            if (latest && latest > bestDate) { bestDate = latest; target = c; }
+            else if (!bestDate && (dryUse[c] || 0) > bestUse) { bestUse = dryUse[c] || 0; target = c; }
+          }
+        }
+        const preT = preOf(target);
+        const estT = preT.reduce((a, l) => a + l.remaining, 0);
+        const want = estT + (need - est);          // 그룹 부족분(need − est)을 target 에 더한다 (그룹이 아니면 want = need)
+        openingOverride[target] = want;
         // 실제 매입량(최근 1년)으로도 모자라면 '기존재고' LOT로 채운다 (인위 보정, LOT명으로 구분)
-        const purchased = pre.filter(l => !(l.expiry && l.expiry < baseline)).reduce((a, l) => a + l.qty, 0);
-        const extra = Math.round((need - purchased) * 10000) / 10000;
-        if (extra > 0.0001) extraRows.push(openingStockRow(inboundForPlan, code, nameOf[code] || code, unitOf[code] || 'kg', extra, baseline));
+        const purchased = preT.filter(l => !(l.expiry && l.expiry < baseline)).reduce((a, l) => a + l.qty, 0);
+        const extra = Math.round((want - purchased) * 10000) / 10000;
+        if (extra > 0.0001) extraRows.push(openingStockRow(inboundForPlan, target, nameOf[target] || target, unitOf[target] || 'kg', extra, baseline));
       }
       {
         const aug = [...inboundForPlan];

@@ -281,6 +281,54 @@ export function buildBaselineLotPool(inboundRows: any[][], baseline: string, ope
   return byCode;
 }
 
+// ============================================================================
+// ★ v3.12.0: 실사 기초재고 방식 (실제 수불)
+//   기존: 기준일 재고를 입고주기로 '추정'하고 모자라면 '기존재고' LOT를 만들어 맞춤.
+//   변경: 기준일(실사일) 시작 시점의 원료·LOT·소비기한·수량을 직접 센 값으로 시작한다.
+//        - 추정·보정 없음. 실사 LOT 에 없는 원료는 그 뒤 입고분에서만 차감, 모자라면 '재고부족'/마이너스로 그대로 드러난다.
+//        - 실사일 이전 입고 기록은 쓰지 않는다 (실사 수량이 곧 그날 시작 재고).
+//   기준일 시작 재고 = 기준일 전날 마감 재고 (기준일 당일 입고분은 기준일 입고로 별도 처리)
+// ============================================================================
+export type OpeningLot = { code: string; name?: string; lot: string; expiry?: string; qty: number; unit?: string };
+export type StockContext = {
+  opening?: { date: string; lots: OpeningLot[] };   // 실사 기초재고 (있으면 '실사 방식')
+  lockedDates?: string[];                            // 확정(잠금)된 날짜 — 로트매칭을 다시 쓰지 않는다
+};
+
+/** 실사 LOT → 입고 행 형식(기준일 전날 입고) + 기준일 이후 입고 행. 기준일 이전 입고 행은 버린다 */
+export function openingToInboundRows(opening: { date: string; lots: OpeningLot[] }, inboundRows: any[][]): any[][] {
+  const eve = new Date(Date.parse(opening.date) - 86400000).toISOString().slice(0, 10);
+  const nameOf: Record<string, { name: string; unit: string }> = {};
+  for (const r of inboundRows) {
+    const c = normMatCode(r?.[1]); if (c && !nameOf[c]) nameOf[c] = { name: r[2]?.toString() || c, unit: r[5]?.toString() || 'kg' };
+  }
+  const rows: any[][] = [];
+  for (const l of opening.lots) {
+    const code = normMatCode(l.code); const qty = Number(l.qty);
+    if (!code || !(qty > 0) || !l.lot) continue;
+    rows.push([eve, code, l.name || nameOf[code]?.name || code, l.lot, qty, l.unit || nameOf[code]?.unit || 'kg', '실사', l.expiry || '', qty]);
+  }
+  for (const r of inboundRows) {
+    const d = normDate(r?.[0]);
+    if (!d || d < opening.date) continue;                  // 실사일 이전·날짜 없는 입고 기록은 쓰지 않음
+    rows.push(r);
+  }
+  return rows;
+}
+
+/** 실사 방식 LOT 풀: 모든 행이 수량 그대로 남아 있고(추정·감소 없음), 소비기한 빠른 순 */
+export function buildExactLotPool(rows: any[][]): Record<string, LotPoolItem[]> {
+  const byCode: Record<string, LotPoolItem[]> = {};
+  for (const row of rows) {
+    const code = normMatCode(row?.[1]);
+    const qty = parseFloat(row?.[4]?.toString() || '0') || 0;
+    if (!code || qty <= 0 || isAdjustmentLot(row[3])) continue;
+    (byCode[code] ||= []).push({ lot: row[3]?.toString() || '', expiry: normDate(row[7]), qty, remaining: qty, inboundDate: normDate(row[0]) });
+  }
+  for (const code of Object.keys(byCode)) sortLotsFEFO(byCode[code]);
+  return byCode;
+}
+
 /** 기준일 이전 날짜 재계산용 (기존 방식: I열 잔량 사용) */
 export function buildLegacyLotPool(inboundRows: any[][]): Record<string, LotPoolItem[]> {
   const byCode: Record<string, LotPoolItem[]> = {};
@@ -1533,18 +1581,24 @@ export class GoogleSheetsService {
 
   // ★ v3.5.77: LOT 매칭 재구축 (특정 날짜들)
   // ★★★ v3.5.95: 만료 LOT 정보 포함 반환 ★★★
-  async rebuildLotMatchingForDates(dates: string[], inboundOverride?: any[][], opts: { dryRun?: boolean; openingOverride?: Record<string, number>; baseline?: string; openLots?: Array<{ item_code: string; lot_number: string; open_date: string; finished_date: string | null }> } = {}): Promise<{ 
+  async rebuildLotMatchingForDates(dates: string[], inboundOverride?: any[][], opts: { dryRun?: boolean; openingOverride?: Record<string, number>; baseline?: string; openLots?: Array<{ item_code: string; lot_number: string; open_date: string; finished_date: string | null }>; exactPool?: boolean; lockedDates?: string[] } = {}): Promise<{ 
     newRows?: any[][];
     totalRows: number; 
     dateResults: Record<string, number>;
     expiredLotsWarning?: string[];  // 만료로 건너뛴 LOT 경고 목록
+    unmatchedRows?: number;         // LOT를 못 찾은 행(N/A·재고부족·SF_BOM미정의) 수
+    skippedLockedDates?: string[];  // 확정(잠금)이라 다시 쓰지 않은 날짜
   }> {
     // 1. 기존 로트매칭 데이터 읽기
     // ★★★ v3.6.11: 로트매칭 읽기 범위 확장 (10000 → 50000) ★★★
     const existingData = await this.readSheet('로트매칭', 'A2:G');
     
     // 2. 대상 날짜 제외한 기존 데이터 보존
-    const dateSet = new Set(dates.map(d => d.replace(/^'/, '')));
+    // ★ v3.12.0: 확정(잠금)된 날짜는 다시 계산하지 않는다 — 서명된 생산일보의 원료 LOT 가 바뀌지 않도록 (보존 행으로 취급, 이후 날짜 LOT 잔량에서 차감)
+    const lockedSet = new Set((opts.lockedDates || []).map(d => d.replace(/^'/, '')));
+    const cleanDates = dates.map(d => d.replace(/^'/, ''));
+    const skippedLockedDates = cleanDates.filter(d => lockedSet.has(d));
+    const dateSet = new Set(cleanDates.filter(d => !lockedSet.has(d)));
     const preservedRows = existingData.filter(row => {
       const rowDate = row[0]?.toString().replace(/^'/, '') || '';
       return !dateSet.has(rowDate);
@@ -1558,9 +1612,11 @@ export class GoogleSheetsService {
     // ★ v3.9.0: 기준일(10/1) 이후 날짜는 '입고량 − 이전 날짜 로트매칭 사용량'으로 LOT 잔량을 이어서 계산.
     //   (이전: 원료입고 시트 I열 잔량을 매번 그대로 써서 날마다 같은 오래된 LOT가 반복 매칭됨)
     const useCarryForward = orderedTargets.length > 0 && orderedTargets[0] >= baseline;
-    const inboundByMaterial = useCarryForward
-      ? buildBaselineLotPool(inboundData, baseline, opts.openingOverride)
-      : buildLegacyLotPool(inboundData);
+    const inboundByMaterial = opts.exactPool
+      ? buildExactLotPool(inboundData)                       // v3.12.0: 실사 방식 (추정 없음)
+      : useCarryForward
+        ? buildBaselineLotPool(inboundData, baseline, opts.openingOverride)
+        : buildLegacyLotPool(inboundData);
     // 기준일 이후의 보존 행(다시 계산하지 않는 날짜)은 해당 날짜에 도달하면 LOT 잔량에서 차감
     const preservedUsageByDate: Record<string, Array<{ code: string; lot: string; qty: number }>> = {};
     if (useCarryForward) {
@@ -1929,8 +1985,9 @@ export class GoogleSheetsService {
       dateResults[cleanDate] = dateRowCount;
     }
     
+    const unmatchedRows = newRows.filter(r => /^(N\/A|재고부족|SF_BOM미정의)/.test(String(r[5] ?? ''))).length;
     if (opts.dryRun) {
-      return { newRows, totalRows: newRows.length, dateResults };
+      return { newRows, totalRows: newRows.length, dateResults, unmatchedRows, skippedLockedDates };
     }
 
     // 7. 기존 데이터 + 새 데이터 합쳐서 저장
@@ -1956,7 +2013,9 @@ export class GoogleSheetsService {
     return { 
       totalRows: newRows.length, 
       dateResults,
-      expiredLotsWarning: allExpiredLotsWarnings.length > 0 ? allExpiredLotsWarnings : undefined
+      expiredLotsWarning: allExpiredLotsWarnings.length > 0 ? allExpiredLotsWarnings : undefined,
+      unmatchedRows,
+      skippedLockedDates
     };
   }
 
@@ -1967,14 +2026,19 @@ export class GoogleSheetsService {
    *  2) 일별수불부: 전일재고 + 입고 − 사용(로트매칭 합계) = 현재고, 날짜 간 연속
    * 기준일 시점 재고는 buildBaselineLotPool 규칙(입고주기 기준 추정)으로 시작한다.
    */
-  async rebuildStockRange(from: string, to: string, inboundOverride?: any[][], openLots?: Array<{ item_code: string; lot_number: string; open_date: string; finished_date: string | null }>): Promise<{ dates: number; lotMatchingRows: number; dailyRows: number; items: number; negativeItems: string[]; openingRaisedItems: number; syntheticOpeningItems: string[] }> {
-    if (from < STOCK_BASELINE_DATE) throw new Error(`시작일은 ${STOCK_BASELINE_DATE} 이후여야 합니다`);
-    const baseline = from;  // v3.9.5: 재계산 시작일을 기준일로 사용
+  async rebuildStockRange(from: string, to: string, inboundOverride?: any[][], openLots?: Array<{ item_code: string; lot_number: string; open_date: string; finished_date: string | null }>, ctx: StockContext = {}): Promise<{ dates: number; lotMatchingRows: number; dailyRows: number; items: number; negativeItems: string[]; openingRaisedItems: number; syntheticOpeningItems: string[]; mode?: 'count' | 'estimate'; baseline?: string; unmatchedRows?: number; lockedSkipped?: number }> {
+    // ★ v3.12.0: 실사 기초재고(ctx.opening)가 있으면 '실사 방식' — 추정 없이 실사 LOT 에서 시작
+    const real = !!ctx.opening;
+    const baseline = real ? ctx.opening!.date : from;  // v3.9.5: (추정 방식) 재계산 시작일을 기준일로 사용
+    if (real) { if (from < baseline) throw new Error(`시작일은 실사 기준일(${baseline}) 이후여야 합니다`); }
+    else if (from < STOCK_BASELINE_DATE) throw new Error(`시작일은 ${STOCK_BASELINE_DATE} 이후여야 합니다`);
     if (to < from) throw new Error('종료일이 시작일보다 빠릅니다');
     const dates: string[] = [];
     for (let d = from; d <= to; d = new Date(Date.parse(d) + 86400000).toISOString().slice(0, 10)) dates.push(d);
     if (dates.length > 120) throw new Error('한 번에 최대 120일까지 재계산할 수 있습니다');
     inboundOverride = applyMaterialAlias(inboundOverride);
+    const lockedSet = new Set(ctx.lockedDates || []);
+    const lotDates = dates.filter(d => !lockedSet.has(d));   // 확정된 날짜는 LOT 를 다시 배정하지 않음
 
     // ★ v3.9.3: 기준일 재고 = max(입고주기 추정, 기준일~첫 신규입고 전날까지 실제 사용량)
     //   대량 매입 품목(예: 5월에 몇 달 치 입고)이 주기 규칙으로 0이 되어 마이너스 나던 문제 해결.
@@ -1983,7 +2047,11 @@ export class GoogleSheetsService {
     const syntheticLots: string[] = [];
     const bumpedLots: string[] = [];
     let inboundAug: any[][] | undefined = inboundOverride;
-    if (true) {
+    if (real) {
+      // 실사 방식: 실사 LOT + 실사일 이후 입고만 사용. 추정·기존재고 LOT 생성 없음
+      const src = applyMaterialAlias(inboundOverride ?? await this.readSheet('원료입고', 'A2:J'))!;
+      inboundAug = openingToInboundRows(ctx.opening!, src);
+    } else {
       const inboundForPlan = inboundOverride ?? await this.readSheet('원료입고', 'A2:J');
       const dry = await this.rebuildLotMatchingForDates(dates, inboundForPlan, { dryRun: true, baseline, openLots });
       const basePool = buildBaselineLotPool(inboundForPlan, baseline);
@@ -2075,7 +2143,10 @@ export class GoogleSheetsService {
       }
     }
 
-    const lm = await this.rebuildLotMatchingForDates(dates, inboundAug, { openingOverride, baseline, openLots });
+    const lm: { totalRows: number; unmatchedRows?: number } = real
+      ? (lotDates.length ? await this.rebuildLotMatchingForDates(lotDates, inboundAug, { baseline, openLots, exactPool: true, lockedDates: ctx.lockedDates })
+                         : { totalRows: 0, unmatchedRows: 0 })
+      : await this.rebuildLotMatchingForDates(dates, inboundAug, { openingOverride, baseline, openLots });
 
     const [inboundRows, lotRows, dailyRows] = await Promise.all([
       inboundAug ? Promise.resolve(inboundAug) : this.readSheet('원료입고', 'A2:J'),
@@ -2083,7 +2154,7 @@ export class GoogleSheetsService {
       this.readSheet('일별수불부', 'A2:H')
     ]);
 
-    const pool = buildBaselineLotPool(inboundRows, baseline, openingOverride);
+    const pool = real ? {} as Record<string, LotPoolItem[]> : buildBaselineLotPool(inboundRows, baseline, openingOverride);
     const info: Record<string, { name: string; unit: string }> = {};
     const inboundByDate: Record<string, Record<string, number>> = {};
     for (const row of inboundRows) {
@@ -2109,6 +2180,12 @@ export class GoogleSheetsService {
     for (const code of Object.keys(info)) {
       stock[code] = (pool[code] || []).filter(l => l.inboundDate < baseline).reduce((a, l) => a + l.remaining, 0);
     }
+    if (real) {   // 실사 수량 합계 = 기준일 시작 재고 (추정·반올림 보정 없음)
+      for (const r of inboundRows) {
+        const code = normMatCode(r?.[1]); const q = parseFloat(r?.[4]?.toString() || '0') || 0;
+        if (code && q > 0 && !isAdjustmentLot(r[3]) && normDate(r[0]) < baseline) stock[code] = (stock[code] || 0) + q;
+      }
+    }
     for (let d = baseline; d < from; d = new Date(Date.parse(d) + 86400000).toISOString().slice(0, 10)) {
       for (const code of Object.keys(info)) stock[code] += (inboundByDate[d]?.[code] || 0) - (usageByDate[d]?.[code] || 0);
     }
@@ -2128,7 +2205,7 @@ export class GoogleSheetsService {
         run[code] += (inboundByDate[d]?.[code] || 0) - (usageByDate[d]?.[code] || 0);
         if (run[code] < (minRun[code] ?? 0)) minRun[code] = run[code];
       }
-      for (const [code, m] of Object.entries(minRun)) if (m < -0.00001) stock[code] += Math.ceil(-m * 10000) / 10000;
+      for (const [code, m] of Object.entries(minRun)) if (m < -0.00001 && (!real || m > -0.001)) stock[code] += Math.ceil(-m * 10000) / 10000;   // 실사 방식: 0.001 미만 반올림 오차만 흡수, 실제 마이너스는 그대로 표시
     }
     const out: any[][] = [];
     const negative = new Set<string>();
@@ -2169,7 +2246,7 @@ export class GoogleSheetsService {
       await this.ensureRowCount('일별수불부', writeRow + out.length + 10);
       await this.writeRowsChunked('일별수불부', writeRow, out);
     }
-    return { dates: dates.length, lotMatchingRows: lm.totalRows, dailyRows: out.length, items: codes.length, negativeItems: [...negative], openingRaisedItems: Object.keys(openingOverride).length, syntheticOpeningItems: syntheticLots, realLotOpeningItems: bumpedLots } as any;
+    return { dates: dates.length, lotMatchingRows: lm.totalRows, dailyRows: out.length, items: codes.length, negativeItems: [...negative], openingRaisedItems: Object.keys(openingOverride).length, syntheticOpeningItems: syntheticLots, realLotOpeningItems: bumpedLots, mode: real ? 'count' : 'estimate', baseline, unmatchedRows: lm.unmatchedRows ?? 0, lockedSkipped: dates.length - lotDates.length } as any;
   }
 
   // ★ v3.5.77: 일별수불부 날짜 추가 (연속성 보장)

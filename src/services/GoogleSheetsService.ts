@@ -1626,7 +1626,7 @@ export class GoogleSheetsService {
     };
 
     // ★ v3.11.0: 동일유형원료 — BOM 원료 LOT로 모자란 양을 같은 그룹 원료의 LOT(소비기한 유효)에서 우선순위 순으로 차감.
-    //   로트매칭 행에는 '실제로 쓴' 원료코드·원료명·LOT를 적고, 원료명 앞에 [동일유형:BOM코드]를 붙여 동일유형 사용을 표시한다.
+    //   로트매칭 행에는 '실제로 쓴' 원료코드·원료명·LOT를 그대로 적는다 (별도 표시 문구 없음).
     //   (수불부는 로트매칭의 원료코드별 합계로 만들어지므로 실제 쓴 원료에서 차감된다)
     const subIdx = buildSubstituteIndex(await this.getSubstituteGroups());
     const nameByCode: Record<string, string> = {};
@@ -1804,7 +1804,7 @@ export class GoogleSheetsService {
               // ★ v3.11.0: 이 원료 LOT가 모자라면 같은 그룹 원료 LOT에서 차감
               {
                 const sub = fillFromSubstitutes(sfCode, remainingUsage, cleanDate, productLot,
-                  (sc, sn) => `[${item.materialCode}][동일유형:${sfCode}]${sn}`);
+                  (sc, sn) => `[${item.materialCode}]${sn}`);
                 if (sub.rows.length) { newRows.push(...sub.rows); dateRowCount += sub.rows.length; }
                 remainingUsage = sub.remaining;
               }
@@ -1895,7 +1895,7 @@ export class GoogleSheetsService {
           // ★ v3.11.0: 이 원료 LOT가 모자라면 같은 그룹 원료 LOT에서 차감 (일보에는 실제 쓴 원료·LOT 표기)
           {
             const sub = fillFromSubstitutes(mCode, remainingUsage, cleanDate, productLot,
-              (sc, sn) => `[동일유형:${mCode}]${sn}`);
+              (sc, sn) => sn);
             if (sub.rows.length) { newRows.push(...sub.rows); dateRowCount += sub.rows.length; }
             remainingUsage = sub.remaining;
           }
@@ -2005,7 +2005,7 @@ export class GoogleSheetsService {
       for (const r of dry.newRows || []) {
         const code = r[2]?.toString() || ''; const d = normDate(r[0]);
         if (!code || code.startsWith('SF') || String(r[5]).startsWith('재고미관리') || DIRECT_USE_CODES.has(code)) continue;
-        nameOf[code] ||= (r[3]?.toString() || code).replace(/^\[[^\]]*\]/, '').replace(/^\[[^\]]*\]/, '');
+        nameOf[code] ||= (r[3]?.toString() || code).replace(/^\[[^\]]*\]/, '');
         const q = parseFloat(r[4]?.toString() || '0') || 0;
         const k = gkey(code);
         ((delta[k] ||= {})[d] = (delta[k][d] || 0) - q);

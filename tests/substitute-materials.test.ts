@@ -65,14 +65,15 @@ describe('동일유형원료 그룹 설정', () => {
 });
 
 describe('동일유형원료 차감 (로트매칭·수불부)', () => {
-  it('BOM 원료 재고가 없으면 같은 그룹 원료 LOT에서 차감하고, 일보에 실제 원료·LOT와 [동일유형] 표시', async () => {
+  it('BOM 원료 재고가 없으면 같은 그룹 원료 LOT에서 차감하고, 일보에는 실제 쓴 원료명·LOT만 표기 (별도 표시 문구 없음)', async () => {
     const { lm, daily, res } = await run({
       inbound: [inb('R114', '통밀(사조)', 'LOT114', 50, '2026-08-20')],
       bomCode: 'R104', bomName: '유기농통밀(사조)',
     });
     expect(lm.length).toBeGreaterThan(0);
     expect(lm.every(r => r[2] === 'R114' && r[5] === 'LOT114')).toBe(true);
-    expect(lm.every(r => String(r[3]).startsWith('[동일유형:R104]통밀(사조)'))).toBe(true);
+    expect(lm.every(r => r[3] === '통밀(사조)')).toBe(true);
+    expect(lm.some(r => /동일유형|대체/.test(String(r[3])))).toBe(false);
     expect(sumBy(lm, 'R114')).toBeCloseTo(25, 4);
     expect(lm.some(r => /^(N\/A|재고부족|기존재고-)/.test(String(r[5])))).toBe(false);
     expect(res.syntheticOpeningItems).toEqual([]);                // 가짜 기존재고 LOT 없음
@@ -96,9 +97,9 @@ describe('동일유형원료 차감 (로트매칭·수불부)', () => {
     const own = lm.filter(r => r[2] === 'R104');
     const sub = lm.filter(r => r[2] === 'R114');
     expect(own.length).toBeGreaterThan(0);
-    expect(own.every(r => r[5] === 'REAL104' && !String(r[3]).startsWith('[동일유형'))).toBe(true);
+    expect(own.every(r => r[5] === 'REAL104' && r[3] === '유기농통밀(사조)')).toBe(true);
     expect(sub.length).toBeGreaterThan(0);
-    expect(sub.every(r => r[5] === 'LOT114' && String(r[3]).startsWith('[동일유형:R104]'))).toBe(true);
+    expect(sub.every(r => r[5] === 'LOT114' && r[3] === '통밀(사조)')).toBe(true);
     expect(sumBy(lm, 'R104') + sumBy(lm, 'R114')).toBeCloseTo(25, 4);
     expect(lm.some(r => /^(N\/A|재고부족|기존재고-)/.test(String(r[5])))).toBe(false);
     expect(res.negativeItems).toEqual([]);
@@ -152,7 +153,7 @@ describe('동일유형원료 차감 (로트매칭·수불부)', () => {
     });
     expect(a.lm.length).toBeGreaterThan(0);
     expect(a.lm.every(r => r[2] === 'R202' && r[5] === 'LOT202')).toBe(true);
-    expect(a.lm.every(r => String(r[3]).startsWith('[동일유형:R201]'))).toBe(true);
+    expect(a.lm.every(r => r[3] === '감자전분B')).toBe(true);
 
     const b = await run({
       inbound: [inb('R114', '통밀(사조)', 'LOT114', 50, '2026-08-20')],

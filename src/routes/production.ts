@@ -6,7 +6,7 @@
 import { Hono } from 'hono';
 import type { Bindings } from '../types';
 import { GoogleSheetsService } from '../services/GoogleSheetsService';
-import { getOpenLotsForRange } from './site-forms';
+import { getOpenLotsForRange, autoUpdateStockForDay, getLockedDay } from './site-forms';
 import { 
   checkStockAvailability, 
   checkSemiFinishedAvailability,
@@ -5011,6 +5011,11 @@ productionRoutes.post('/simple', async (c) => {
     if (!prod_date || !items || !Array.isArray(items) || items.length === 0) {
       return c.json({ success: false, error: 'prod_date, items 또는 product_code 필수' }, 400);
     }
+
+    {   // ★ v3.12.0: 확정된 날짜에는 생산을 추가·수정할 수 없다 (확정 해제 후 수정)
+      const lk = await getLockedDay(c.env.DB, prod_date);
+      if (lk) return c.json({ success: false, error: `${prod_date} 은(는) ${lk.locked_by}님이 확정한 날짜입니다. 생산을 추가·수정하려면 '일마감 확정'에서 먼저 확정을 해제하세요.` }, 409);
+    }
     
     const lotNum = lot_number || prod_date.replace(/-/g, '').slice(2);
     
@@ -5069,7 +5074,11 @@ productionRoutes.post('/simple', async (c) => {
     
     console.log(`[production/simple] 자동 갱신 조건: service=${!!service}`);
     
-    if (service) {
+    // ★ v3.12.0: 실사 기초재고 방식이면 실사 LOT 기준으로 그날 원료 LOT·수불을 갱신 (기존 흐름은 건너뜀)
+    const realDay = service ? await autoUpdateStockForDay(c, service, prod_date) : { handled: false } as any;
+    if (realDay.handled) { lotMatchingResult = realDay.lot || null; dailyStockResult = realDay.daily || null; autoUpdateError = realDay.error || null; }
+    
+    if (service && !realDay.handled) {
       try {
         // LOT 매칭 자동 생성 (해당 날짜만)
         console.log(`[production/simple] LOT 매칭 생성 시작: ${prod_date}`);
@@ -5133,6 +5142,11 @@ productionRoutes.post('/simple-batch', async (c) => {
     
     if (!actualProdDate || !items || !Array.isArray(items) || items.length === 0) {
       return c.json({ success: false, error: 'prod_date 또는 production_date, items 필수' }, 400);
+    }
+
+    {   // ★ v3.12.0: 확정된 날짜에는 생산을 추가·수정할 수 없다
+      const lk = await getLockedDay(c.env.DB, actualProdDate);
+      if (lk) return c.json({ success: false, error: `${actualProdDate} 은(는) ${lk.locked_by}님이 확정한 날짜입니다. 생산을 추가·수정하려면 '일마감 확정'에서 먼저 확정을 해제하세요.` }, 409);
     }
     
     const lotNum = lot_number || actualProdDate.replace(/-/g, '').slice(2);
@@ -5207,8 +5221,12 @@ productionRoutes.post('/simple-batch', async (c) => {
     
     console.log(`[production/simple-batch] 자동 갱신 조건: service=${!!service}, sheetSent=${sheetSent}`);
     
+    // ★ v3.12.0: 실사 기초재고 방식이면 실사 LOT 기준으로 그날 원료 LOT·수불을 갱신 (기존 흐름은 건너뜀)
+    const realDay = service ? await autoUpdateStockForDay(c, service, actualProdDate) : { handled: false } as any;
+    if (realDay.handled) { lotMatchingResult = realDay.lot || null; dailyStockResult = realDay.daily || null; autoUpdateError = realDay.error || null; }
+
     // ★ v3.6.25: service만 있으면 자동 갱신 시도 (sheetSent 조건 제거)
-    if (service) {
+    if (service && !realDay.handled) {
       try {
         // 4-1. LOT 매칭 자동 생성 (해당 날짜만)
         console.log(`[production/simple-batch] LOT 매칭 생성 시작: ${actualProdDate}`);

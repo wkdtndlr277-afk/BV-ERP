@@ -483,13 +483,22 @@
   window.scSave = scSave; window.scPrint = scPrint;
 
   // 일마감 화면에 '수불 다시 맞추기' 버튼
+  //  v3.12.0: 실사 기초재고가 저장되어 있으면 그 재고에서 이어서 계산(추정 없음), 확정된 날짜는 건드리지 않는다.
   async function rebuildStock() {
     const to = (document.getElementById('dc-date') || {}).value || today();
-    if (!confirm(`2026-09-01 ~ ${to} 생산일보 원료 LOT와 일별수불부를 다시 계산합니다 (2~3분). 진행할까요?`)) return;
-    const btn = document.getElementById('dc-rebuild'); if (btn) { btn.disabled = true; btn.textContent = '계산 중… (2~3분)'; }
+    if (!confirm(`${to}까지 확정되지 않은 날짜의 생산일보 원료 LOT와 일별수불부를 다시 계산합니다 (확정된 날짜는 그대로 둡니다). 1~3분 걸릴 수 있습니다. 진행할까요?`)) return;
+    const btn = document.getElementById('dc-rebuild'); if (btn) { btn.disabled = true; btn.textContent = '계산 중… (1~3분)'; }
     try {
-      const { data } = await axios.post('/api/sheets/rebuild-stock-range', { from: '2026-09-01', to }, { timeout: 600000 });
-      toast(data.negativeItems?.length ? `완료 · 마이너스 남은 원료: ${data.negativeItems.join(', ')}` : `완료 · ${data.dates}일 재계산, 마이너스 없음`, data.negativeItems?.length ? 'warning' : 'success');
+      const { data } = await axios.post('/api/sheets/rebuild-stock-range', { to }, { timeout: 600000 });
+      if (data.allLocked) { toast(`${to}까지 모두 확정된 날짜입니다 (확정: ~${data.lockedThrough})`, 'info'); }
+      else {
+        const parts = [];
+        if (data.mode === 'count') parts.push(`실사 재고 기준 ${data.from}~${to} ${data.dates}일 계산`); else parts.push(`${data.dates}일 재계산 (추정 재고 방식)`);
+        if (data.unmatchedRows) parts.push(`LOT 미확인 ${data.unmatchedRows}건`);
+        if (data.negativeItems?.length) parts.push(`마이너스 원료: ${data.negativeItems.join(', ')}`);
+        const warn = data.unmatchedRows || data.negativeItems?.length;
+        toast('완료 · ' + parts.join(' · ') + (warn ? ' — 입고·실사 누락을 확인하세요' : ' · 이상 없음'), warn ? 'warning' : 'success');
+      }
       runClose();
     } catch (e) { toast(errMsg(e), 'error'); }
     finally { if (btn) { btn.disabled = false; btn.textContent = '수불 다시 맞추기'; } }
@@ -521,6 +530,9 @@
         `사용 중(이전 개봉) ${ev.in_use.length}건 · 생산일보 원료 LOT는 개봉 기록 LOT를 우선 배정`],
       ['일마감 점검', cl ? `마감자 <b>${esc(cl.closed_by)}</b> · ${esc(cl.closed_at)}` : miss('미기록'),
         cl ? `${({ ok: '전 항목 정상', warning: '확인 항목 있음', error: '처리 필요 항목 있음' })[cl.summary] || '-'}${cl.remark ? ' · 조치: ' + esc(cl.remark) : ''}` : '일마감 점검 화면에서 마감 확인 필요'],
+      ['수불·LOT 확정', ev.lock ? `확정자 <b>${esc(ev.lock.locked_by)}</b> · ${esc(ev.lock.locked_at)}` : (ev.opening ? miss('미확정') : '추정 재고 기준'),
+        ev.lock ? `원료 LOT·수불 고정${ev.lock.note ? ' · ' + esc(ev.lock.note) : ''} · 시작 재고: ${ev.opening ? esc(ev.opening.base_date) + ' 실사(' + esc(ev.opening.counted_by || '') + ')' : '-'}`
+          : (ev.opening ? '일마감 확정 화면에서 확정하면 이 날짜의 원료 LOT·수불이 고정됩니다' : '실사 기초재고가 아직 없습니다 (재고가 추정값입니다)')],
     ];
     let html = H('◆ 기록 확인 (관리자 점검 근거)') + `<table><thead><tr><th style="width:150px">기록</th><th style="width:210px">확인</th><th>내용</th></tr></thead><tbody>${status.map((r) => `<tr><td>${r[0]}</td><td>${r[1]}</td><td>${r[2]}</td></tr>`).join('')}</tbody></table>`;
     if (cl && cl.issues.length) html += `<table><thead><tr><th style="width:150px">일마감 점검 항목</th><th style="width:70px">결과</th><th>내용</th></tr></thead><tbody>${cl.issues.map((i) => `<tr><td>${esc(i.check)}</td><td class="center">${({ ok: '정상', warning: '확인', error: '처리필요' })[i.level] || ''}</td><td>${esc(i.message)}</td></tr>`).join('')}</tbody></table>`;
@@ -571,8 +583,214 @@
     };
   }
 
+
+  // ── 기초재고 실사 (LOT별) · 일마감 확정 (v3.12.0) ─────────────────────────
+  //  12월부터 '진짜 수불': 창고에서 직접 센 LOT별 재고가 시작 재고. 이후 입고·생산만 반영하고, 확정한 날짜는 고정한다.
+  let oc = { rows: [], materials: [], meta: null };
+  const ocNormDate = (v) => {
+    const t = String(v || '').trim().replace(/\./g, '-').replace(/\//g, '-');
+    let m = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/); if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+    m = t.match(/^(\d{4})(\d{2})(\d{2})$/); if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+    m = t.match(/^(\d{2})-(\d{1,2})-(\d{1,2})$/); if (m) return `20${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+    return t;
+  };
+  function ocNameOf(code) { const m = oc.materials.find((x) => x.item_code === String(code).trim().toUpperCase()); return m ? m.item_name : ''; }
+  function ocUnitOf(code) { const m = oc.materials.find((x) => x.item_code === String(code).trim().toUpperCase()); return m ? m.unit : 'kg'; }
+  function ocRowHtml(r, i) {
+    return `<tr data-i="${i}"><td class="p-1"><input class="oc-code w-24 border rounded px-2 py-1" list="oc-codes" value="${esc(r.item_code)}" placeholder="R001"></td>
+      <td class="p-1 text-gray-600 oc-name">${esc(r.item_name || ocNameOf(r.item_code))}</td>
+      <td class="p-1"><input class="oc-lot w-44 border rounded px-2 py-1" value="${esc(r.lot_number)}" placeholder="포대 라벨의 LOT"></td>
+      <td class="p-1"><input class="oc-exp border rounded px-2 py-1" type="date" value="${esc(r.expiry_date)}"></td>
+      <td class="p-1"><input class="oc-qty w-28 border rounded px-2 py-1 text-right" inputmode="decimal" value="${esc(r.qty)}" placeholder="0"></td>
+      <td class="p-1 text-gray-500 oc-unit">${esc(r.unit || ocUnitOf(r.item_code))}</td>
+      <td class="p-1 whitespace-nowrap"><button class="oc-add text-teal-700 px-2" title="같은 원료의 다른 LOT 줄 추가">＋LOT</button><button class="oc-del text-red-600 px-2" title="줄 삭제">✕</button></td></tr>`;
+  }
+  function ocSync() {   // 화면 입력 → oc.rows
+    oc.rows = [...document.querySelectorAll('#oc-table tbody tr')].map((tr) => ({
+      item_code: tr.querySelector('.oc-code').value.trim().toUpperCase(), lot_number: tr.querySelector('.oc-lot').value.trim(),
+      expiry_date: tr.querySelector('.oc-exp').value, qty: tr.querySelector('.oc-qty').value.trim(),
+      item_name: tr.querySelector('.oc-name').textContent, unit: tr.querySelector('.oc-unit').textContent || 'kg' }));
+  }
+  function ocDraw() {
+    const tb = document.querySelector('#oc-table tbody'); if (!tb) return;
+    tb.innerHTML = oc.rows.map(ocRowHtml).join('');
+    ocSummary();
+  }
+  function ocSummary() {
+    const filled = oc.rows.filter((r) => r.item_code && Number(String(r.qty).replace(/,/g, '')) > 0);
+    const el = document.getElementById('oc-sum'); if (el) el.textContent = `입력된 LOT ${filled.length}개 · 원료 ${new Set(filled.map((r) => r.item_code)).size}종 (수량이 비어 있는 줄은 저장되지 않습니다)`;
+  }
+  async function renderOpeningCount() {
+    document.getElementById('page-content').innerHTML = `
+      <div class="space-y-4 max-w-6xl">
+        <div><h2 class="text-2xl font-bold text-gray-800"><i class="fas fa-warehouse text-teal-600 mr-2"></i>기초재고 실사 (LOT별)</h2>
+          <p class="text-sm text-gray-500 mt-1">진짜 수불의 시작점입니다. 창고에서 원료를 직접 세어 <b>원료·LOT·소비기한·수량</b>을 입력하면, 이 재고가 기준일 아침의 시작 재고가 됩니다. 추정값은 쓰지 않습니다.
+            LOT 번호는 포대 라벨·입고 등록과 똑같이 적어 주세요. 기준일 당일 입고분은 실사 후 입고 등록하세요.</p></div>
+        <div id="oc-banner"></div>
+        <div class="bg-white rounded-xl shadow p-4 flex flex-wrap gap-3 items-end">
+          <label><span class="text-sm text-gray-600">기준일 (이 날 아침 재고)</span><input id="oc-date" type="date" value="${today()}" class="mt-1 border rounded-lg px-3 py-2"></label>
+          <label><span class="text-sm text-gray-600">실사자</span><input id="oc-by" value="${esc(store.get('bv_checker'))}" class="mt-1 border rounded-lg px-3 py-2" placeholder="이름"></label>
+          <button id="oc-tpl" class="bg-gray-100 border rounded-lg px-4 py-2.5">원료 전체 줄 만들기</button>
+          <button id="oc-print" class="bg-gray-700 text-white rounded-lg px-4 py-2.5"><i class="fas fa-print mr-1"></i>실사표 출력</button>
+          <button id="oc-paste-toggle" class="bg-gray-100 border rounded-lg px-4 py-2.5">엑셀에서 붙여넣기</button>
+          <button id="oc-save" class="bg-teal-600 text-white rounded-lg px-5 py-2.5 font-medium">저장</button>
+        </div>
+        <div id="oc-paste" class="bg-white rounded-xl shadow p-4 hidden">
+          <p class="text-sm text-gray-600 mb-2">엑셀에서 <b>원료코드 · LOT · 소비기한 · 수량</b> 네 칸을 순서대로 복사해 붙여넣으세요 (제목 줄 없이).</p>
+          <textarea id="oc-paste-text" rows="6" class="w-full border rounded-lg p-2 font-mono text-sm" placeholder="R001&#9;20260901-R001-001&#9;2027-08-31&#9;25"></textarea>
+          <div class="mt-2"><button id="oc-paste-apply" class="bg-teal-600 text-white rounded-lg px-4 py-2">표에 추가</button></div>
+        </div>
+        <div class="bg-white rounded-xl shadow overflow-hidden">
+          <div class="px-4 py-3 border-b text-sm text-gray-600" id="oc-sum"></div>
+          <div class="overflow-x-auto"><table class="w-full text-sm" id="oc-table">
+            <thead class="bg-gray-50 text-gray-600"><tr><th class="p-2 text-left">원료코드</th><th class="p-2 text-left">원료명</th><th class="p-2 text-left">LOT</th><th class="p-2 text-left">소비기한</th><th class="p-2 text-right">실사 수량</th><th class="p-2">단위</th><th class="p-2"></th></tr></thead>
+            <tbody></tbody></table></div>
+          <div class="p-3 border-t"><button id="oc-addrow" class="text-teal-700">＋ 줄 추가</button></div>
+        </div>
+        <datalist id="oc-codes"></datalist>
+      </div>`;
+    const $ = (id) => document.getElementById(id);
+    try {
+      const { data } = await axios.get('/api/site/opening-count'); oc.materials = data.materials || [];
+      $('oc-codes').innerHTML = oc.materials.map((m) => `<option value="${esc(m.item_code)}">${esc(m.item_name)}</option>`).join('');
+      oc.meta = data;
+      if (data.head) {
+        $('oc-date').value = data.head.base_date; $('oc-by').value = data.head.counted_by || $('oc-by').value;
+        oc.rows = (data.lots || []).map((l) => ({ item_code: l.item_code, item_name: l.item_name, lot_number: l.lot_number, expiry_date: l.expiry_date || '', qty: l.qty, unit: l.unit }));
+        $('oc-banner').innerHTML = `<div class="p-3 rounded-lg bg-emerald-50 text-emerald-800 text-sm"><i class="fas fa-check-circle mr-1"></i>저장된 기초재고: <b>${esc(data.head.base_date)}</b> 시작 · ${data.head.lot_count}개 LOT · 실사자 ${esc(data.head.counted_by || '')} (${esc(data.head.counted_at || '')})
+          ${data.locked_days ? `<br><span class="text-red-700">확정된 날짜가 ${data.locked_days}일 있어 수정할 수 없습니다. 바꾸려면 '일마감 확정'에서 확정을 먼저 해제하세요.</span>` : ''}</div>`;
+        if (data.locked_days) $('oc-save').disabled = true;
+      } else {
+        $('oc-banner').innerHTML = `<div class="p-3 rounded-lg bg-amber-50 text-amber-800 text-sm"><i class="fas fa-exclamation-triangle mr-1"></i>아직 기초재고가 없습니다. 지금은 입고 기록으로 추정한 재고로 계산됩니다. 실사를 저장하면 그 재고에서 시작합니다.</div>`;
+      }
+    } catch (e) { $('oc-banner').innerHTML = `<div class="p-3 rounded-lg bg-red-50 text-red-700 text-sm">${esc(errMsg(e))}</div>`; }
+    if (!oc.rows.length) oc.rows = [{ item_code: '', lot_number: '', expiry_date: '', qty: '' }];
+    ocDraw();
+    const tb = document.querySelector('#oc-table tbody');
+    tb.addEventListener('input', (ev) => {
+      const tr = ev.target.closest('tr'); if (!tr) return;
+      if (ev.target.classList.contains('oc-code')) { const c = ev.target.value.trim().toUpperCase(); tr.querySelector('.oc-name').textContent = ocNameOf(c); tr.querySelector('.oc-unit').textContent = ocUnitOf(c); }
+      ocSync(); ocSummary();
+    });
+    tb.addEventListener('click', (ev) => {
+      const tr = ev.target.closest('tr'); if (!tr) return; const i = Number(tr.dataset.i);
+      if (ev.target.classList.contains('oc-del')) { ocSync(); oc.rows.splice(i, 1); if (!oc.rows.length) oc.rows.push({ item_code: '', lot_number: '', expiry_date: '', qty: '' }); ocDraw(); }
+      if (ev.target.classList.contains('oc-add')) { ocSync(); const c = oc.rows[i].item_code; oc.rows.splice(i + 1, 0, { item_code: c, lot_number: '', expiry_date: '', qty: '' }); ocDraw(); }
+    });
+    $('oc-addrow').addEventListener('click', () => { ocSync(); oc.rows.push({ item_code: '', lot_number: '', expiry_date: '', qty: '' }); ocDraw(); });
+    $('oc-tpl').addEventListener('click', () => {
+      ocSync(); const have = new Set(oc.rows.map((r) => r.item_code));
+      const add = oc.materials.filter((m) => !have.has(m.item_code)).map((m) => ({ item_code: m.item_code, item_name: m.item_name, unit: m.unit, lot_number: '', expiry_date: '', qty: '' }));
+      oc.rows = oc.rows.filter((r) => r.item_code || r.lot_number || r.qty).concat(add); ocDraw(); toast(`원료 ${add.length}종 줄을 만들었습니다. 재고가 있는 줄만 LOT·소비기한·수량을 입력하세요`, 'info');
+    });
+    $('oc-paste-toggle').addEventListener('click', () => $('oc-paste').classList.toggle('hidden'));
+    $('oc-paste-apply').addEventListener('click', () => {
+      ocSync(); const add = [];
+      for (const line of $('oc-paste-text').value.split(/\r?\n/)) {
+        if (!line.trim()) continue; const c = line.split(/\t|,|\s{2,}/).map((x) => x.trim());
+        if (c.length < 4) { toast(`네 칸이 아닌 줄이 있습니다: ${line.slice(0, 30)}`, 'error'); return; }
+        add.push({ item_code: c[0].toUpperCase(), lot_number: c[1], expiry_date: ocNormDate(c[2]), qty: c[3].replace(/,/g, '') });
+      }
+      oc.rows = oc.rows.filter((r) => r.item_code || r.lot_number || r.qty).concat(add); ocDraw(); $('oc-paste-text').value = ''; $('oc-paste').classList.add('hidden'); toast(`${add.length}줄을 추가했습니다`, 'success');
+    });
+    $('oc-save').addEventListener('click', ocSave);
+    $('oc-print').addEventListener('click', ocPrint);
+  }
+  async function ocSave() {
+    ocSync(); const by = document.getElementById('oc-by').value.trim(); store.set('bv_checker', by);
+    const base = document.getElementById('oc-date').value;
+    const n = oc.rows.filter((r) => r.item_code && Number(String(r.qty).replace(/,/g, '')) > 0).length;
+    if (!n) return toast('수량이 입력된 줄이 없습니다', 'error');
+    if (!confirm(`${base} 아침 시작 재고로 ${n}개 LOT를 저장합니다.\n이후 계산은 추정이 아니라 이 숫자에서 시작합니다. 저장할까요?`)) return;
+    try {
+      const { data } = await axios.post('/api/site/opening-count', { base_date: base, counted_by: by, lots: oc.rows });
+      toast(data.message + (data.warnings?.length ? `\n주의 ${data.warnings.length}건: ${data.warnings.slice(0, 3).join(' / ')}` : ''), data.warnings?.length ? 'warning' : 'success');
+      renderOpeningCount();
+    } catch (e) { toast(errMsg(e), 'error'); alert(errMsg(e)); }
+  }
+  function ocPrint() {
+    const w = window.open('', '_blank'); if (!w) return toast('팝업이 차단되었습니다', 'error');
+    const base = document.getElementById('oc-date').value;
+    const rows = oc.materials.map((m) => `<tr><td>${esc(m.item_code)}</td><td style="text-align:left">${esc(m.item_name)}</td><td>${esc(m.unit)}</td><td></td><td></td><td></td></tr><tr><td></td><td></td><td></td><td></td><td></td><td></td></tr>`).join('');
+    w.document.write(`<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><title>기초재고 실사표 ${esc(base)}</title><style>
+      body{font-family:'Malgun Gothic',sans-serif;font-size:10.5px;margin:10mm} h1{text-align:center;font-size:20px;margin:0 0 8px} table{border-collapse:collapse;width:100%} th,td{border:1px solid #000;padding:3px 4px;text-align:center;height:17px} th{background:#eee} thead{display:table-header-group} tr{page-break-inside:avoid}
+      .sign td{height:38px;width:90px}</style></head><body>
+      <table style="width:auto;margin-left:auto" class="sign"><tr><th>실사</th><th>검토</th><th>승인</th></tr><tr><td></td><td></td><td></td></tr></table>
+      <h1>원료 기초재고 실사표</h1><p>기준일: ${esc(base)} (이 날 아침, 생산 시작 전) · 실사자: ________ · LOT는 포대 라벨 그대로, 같은 원료에 LOT가 여러 개면 줄을 나눠 적습니다.</p>
+      <table><thead><tr><th style="width:60px">원료코드</th><th>원료명</th><th style="width:34px">단위</th><th style="width:150px">LOT</th><th style="width:90px">소비기한</th><th style="width:80px">실사 수량</th></tr></thead><tbody>${rows}</tbody></table>
+      <p style="color:#666;margin-top:8px">(주)본비반트 HACCP 통합관리시스템 출력</p></body></html>`);
+    w.document.close(); setTimeout(() => w.print(), 300);
+  }
+
+  // 일마감 확정
+  async function renderDayLock() {
+    document.getElementById('page-content').innerHTML = `
+      <div class="space-y-4 max-w-5xl">
+        <div><h2 class="text-2xl font-bold text-gray-800"><i class="fas fa-lock text-indigo-600 mr-2"></i>일마감 확정</h2>
+          <p class="text-sm text-gray-500 mt-1">확정한 날짜의 생산일보 <b>원료 LOT와 수불은 고정</b>됩니다. 이후 "수불 다시 맞추기"를 해도 바뀌지 않고, 다음 날부터 그 사용량을 반영해 이어집니다.
+            확정 뒤에 생산실적·입고가 바뀌면 아래에 <span class="text-red-600">확정 후 변경됨</span>으로 표시됩니다.</p></div>
+        <div id="dl-body"><div class="p-6 text-gray-500"><i class="fas fa-spinner fa-spin mr-1"></i>불러오는 중…</div></div>
+      </div>`;
+    await loadDL();
+  }
+  async function loadDL() {
+    const out = document.getElementById('dl-body');
+    try {
+      const { data } = await axios.get('/api/site/day-lock');
+      if (!data.opening) { out.innerHTML = `<div class="p-4 rounded-lg bg-amber-50 text-amber-800">먼저 <a href="#opening-count" class="underline font-bold">기초재고 실사</a>를 저장해야 확정할 수 있습니다.</div>`; return; }
+      const yesterday = new Date(Date.parse(today()) - 86400000).toISOString().slice(0, 10);
+      const defTo = data.next_open && yesterday >= data.next_open ? yesterday : (data.next_open || today());
+      out.innerHTML = `
+        <div class="bg-white rounded-xl shadow p-4 space-y-3">
+          <div class="text-sm text-gray-700">시작 재고: <b>${esc(data.opening.base_date)}</b> 아침 실사 (${data.opening.lot_count}개 LOT · ${esc(data.opening.counted_by || '')})
+            · 확정 완료: <b>${data.last_locked ? '~' + esc(data.last_locked) : '없음'}</b> · 다음 확정 시작일: <b>${esc(data.next_open)}</b></div>
+          <div class="flex flex-wrap gap-3 items-end">
+            <label><span class="text-sm text-gray-600">여기까지 확정</span><input id="dl-to" type="date" value="${esc(defTo)}" min="${esc(data.next_open)}" max="${esc(data.today)}" class="mt-1 border rounded-lg px-3 py-2"></label>
+            <label><span class="text-sm text-gray-600">확정자</span><input id="dl-by" value="${esc(store.get('bv_checker'))}" class="mt-1 border rounded-lg px-3 py-2" placeholder="이름"></label>
+            <button id="dl-go" class="bg-indigo-600 text-white rounded-lg px-5 py-2.5 font-medium">확정하기</button>
+          </div>
+          <p class="text-xs text-gray-500">확정 전에 그날까지 최신 생산·입고·개봉 기록으로 원료 LOT를 한 번 다시 계산합니다 (1~3분). LOT를 못 찾은 원료나 마이너스 재고가 있으면 알려드립니다.</p>
+        </div>
+        <div class="bg-white rounded-xl shadow overflow-hidden">
+          <div class="px-4 py-3 border-b font-bold">확정 현황 (최근 90일)</div>
+          <table class="w-full text-sm"><thead class="bg-gray-50 text-gray-600"><tr><th class="p-2 text-left">날짜</th><th class="p-2 text-left">확정자</th><th class="p-2 text-left">확정 시각</th><th class="p-2 text-left">상태</th><th class="p-2"></th></tr></thead>
+          <tbody class="divide-y">${data.locks.length ? data.locks.map((l) => {
+            const ch = l.changed && (l.changed.production || l.changed.inbound);
+            const st = ch ? `<span class="text-red-600 font-bold">확정 후 변경됨 (${[l.changed.production && '생산실적', l.changed.inbound && '입고'].filter(Boolean).join('·')})</span>` : (l.note ? `<span class="text-amber-700">${esc(l.note)}</span>` : '<span class="text-emerald-700">정상</span>');
+            return `<tr><td class="p-2">${esc(l.date)}</td><td class="p-2">${esc(l.by)}</td><td class="p-2 text-gray-500">${esc(l.at)}</td><td class="p-2">${st}</td><td class="p-2 text-right"><button class="dl-unlock text-red-600" data-d="${esc(l.date)}">여기부터 해제</button></td></tr>`; }).join('') : '<tr><td class="p-4 text-gray-400" colspan="5">아직 확정한 날짜가 없습니다</td></tr>'}</tbody></table>
+          ${data.change_check_error ? `<div class="p-3 text-xs text-amber-700">변경 여부를 확인하지 못했습니다: ${esc(data.change_check_error)}</div>` : ''}
+        </div>
+        ${data.logs.length ? `<div class="bg-white rounded-xl shadow overflow-hidden"><div class="px-4 py-3 border-b font-bold">확정·해제 이력</div>
+          <table class="w-full text-sm"><tbody class="divide-y">${data.logs.map((g) => `<tr><td class="p-2 text-gray-500 whitespace-nowrap">${esc(g.at)}</td><td class="p-2 whitespace-nowrap font-medium ${g.action === '해제' ? 'text-red-600' : 'text-indigo-700'}">${esc(g.action)}</td><td class="p-2">${esc(g.by_name)}</td><td class="p-2 text-gray-600">${esc(g.reason)}</td></tr>`).join('')}</tbody></table></div>` : ''}`;
+      document.getElementById('dl-go').addEventListener('click', () => dlConfirm(false));
+      out.querySelectorAll('.dl-unlock').forEach((b) => b.addEventListener('click', () => dlUnlock(b.dataset.d)));
+    } catch (e) { out.innerHTML = `<div class="p-4 rounded-lg bg-red-50 text-red-700">${esc(errMsg(e))}</div>`; }
+  }
+  async function dlConfirm(force) {
+    const through = document.getElementById('dl-to').value; const by = document.getElementById('dl-by').value.trim(); store.set('bv_checker', by);
+    if (!by) return toast('확정자 이름을 입력해 주세요', 'error');
+    if (!force && !confirm(`${through}까지 확정합니다. 확정한 날짜의 원료 LOT·수불은 고정됩니다. 진행할까요?`)) return;
+    const btn = document.getElementById('dl-go'); btn.disabled = true; btn.textContent = '계산·확정 중… (1~3분)';
+    try {
+      const { data } = await axios.post('/api/site/day-lock/confirm', { through, by, force }, { timeout: 600000 });
+      toast(data.message, data.forced ? 'warning' : 'success'); loadDL();
+    } catch (e) {
+      const d = e?.response?.data;
+      if (d?.needForce) { btn.disabled = false; btn.textContent = '확정하기'; if (confirm(d.message + '\n\n그래도 확정할까요?')) return dlConfirm(true); return; }
+      toast(errMsg(e), 'error'); btn.disabled = false; btn.textContent = '확정하기';
+    }
+  }
+  async function dlUnlock(from) {
+    const by = (document.getElementById('dl-by') || {}).value?.trim() || store.get('bv_checker') || '';
+    if (!by) return toast('위의 확정자 칸에 이름을 먼저 입력해 주세요', 'error');
+    const reason = prompt(`${from} 이후 확정을 모두 풉니다.\n해제 사유를 적어 주세요 (기록으로 남습니다):`);
+    if (!reason || reason.trim().length < 2) return;
+    try { const { data } = await axios.post('/api/site/day-lock/unlock', { from, by, reason: reason.trim() }); toast(data.message, 'success'); loadDL(); }
+    catch (e) { toast(errMsg(e), 'error'); }
+  }
+
   // ── 라우터 연결 ──────────────────────────────────────────────────────────
-  const PAGES = { 'open-lot': renderOpenLot, 'daily-close': renderDailyClose, 'lot-history': renderLotTrace, 'production-check': renderProductionCheck, 'stock-count': renderStockCount };
+  const PAGES = { 'open-lot': renderOpenLot, 'daily-close': renderDailyClose, 'lot-history': renderLotTrace, 'production-check': renderProductionCheck, 'stock-count': renderStockCount, 'opening-count': renderOpeningCount, 'day-lock': renderDayLock };
   if (typeof window.renderPage === 'function') {
     const base = window.renderPage;
     window.renderPage = function (page) {

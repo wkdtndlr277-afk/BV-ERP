@@ -3,6 +3,7 @@
 // v3.5.19: Google Sheets SSOT + D1 특수문자 이스케이프 최적화
 import { Hono } from 'hono';
 import { GoogleSheetsService } from '../services/GoogleSheetsService';
+import { autoUpdateStockForDay } from './site-forms';
 
 type Bindings = {
   DB: D1Database;
@@ -1634,7 +1635,10 @@ orderUpload.post('/complete-production', async (c) => {
     
     try {
       console.log(`[complete-production] 일별수불부 생성 시작: ${production_date}`);
-      dailyStockResult = await service.addDailyStockDate(production_date);
+      // ★ v3.12.0: 실사 기초재고 방식이면 실사 LOT 기준으로 LOT 배정 + 수불 갱신
+      const realDay = await autoUpdateStockForDay(c, service, production_date);
+      if (realDay.handled) { dailyStockResult = realDay.daily || null; if (realDay.error) autoUpdateError = realDay.error; }
+      else dailyStockResult = await service.addDailyStockDate(production_date);
       console.log(`[complete-production] 일별수불부 완료: ${dailyStockResult?.new_rows || 0}행`);
     } catch (stockError: any) {
       console.error('[complete-production] 일별수불부 실패:', stockError.message);

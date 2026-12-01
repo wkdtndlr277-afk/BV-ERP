@@ -5,7 +5,7 @@
  */
 import { Hono } from 'hono';
 import type { Bindings } from '../types';
-import { GoogleSheetsService } from '../services/GoogleSheetsService';
+import { GoogleSheetsService, STOCK_BASELINE_DATE, openingToInboundRows, type StockContext } from '../services/GoogleSheetsService';
 
 export const siteForms = new Hono<{ Bindings: Bindings }>();
 
@@ -376,6 +376,8 @@ siteForms.post('/production-check/apply', async (c) => {
   try {
     await ensureCheckTables(c.env.DB);
     const svc = sheetSvc(c);
+    const lk = await getLockedDay(c.env.DB, date);
+    if (lk) return c.json({ success: false, error: `${date} 은(는) ${lk.locked_by}님이 확정한 날짜입니다. 수량을 바꾸려면 '일마감 확정'에서 먼저 확정을 해제하세요.` }, 409);
     const saved = (await c.env.DB.prepare('SELECT * FROM production_check WHERE check_date = ? AND actual_qty IS NOT NULL AND actual_qty <> registered_qty').bind(date).all<any>()).results || [];
     if (!saved.length) return c.json({ success: true, changed: 0, message: '바꿀 품목이 없습니다' });
     const prod = await svc.readSheet('생산실적', 'A2:H');
@@ -387,7 +389,7 @@ siteForms.post('/production-check/apply', async (c) => {
       changed.push({ product_code: s.product_code, channel: s.channel, from: num(prod[i][3]), to: s.actual_qty });
       await c.env.DB.prepare('UPDATE production_check SET registered_qty = actual_qty WHERE id = ?').bind(s.id).run();
     }
-    if (changed.length) await svc.rebuildLotMatchingForDates([date], undefined, { openLots: await getOpenLotsForRange(c.env.DB, date, date) });
+    if (changed.length) await refreshStockForDay(c, svc, date);
     await c.env.DB.prepare('UPDATE production_check_head SET applied_at = ? WHERE check_date = ?').bind(kstNow(), date).run();
     return c.json({ success: true, changed: changed.length, items: changed, message: '생산실적 수량과 그날 원료 LOT 배정을 다시 계산했습니다. 일별수불부는 일마감 점검의 "수불 다시 맞추기"로 정리하세요.' });
   } catch (e: any) { return c.json({ success: false, error: e.message }, 500); }
@@ -490,11 +492,272 @@ siteForms.get('/report-evidence', async (c) => {
   const inUse = (await db.prepare(`SELECT item_code, item_name, lot_number, expiry_date, open_date, opened_by FROM material_open_log
     WHERE open_date < ? AND (finished_date IS NULL OR finished_date >= ?) ORDER BY item_code`).bind(date, date).all<any>()).results || [];
   const close = await db.prepare('SELECT * FROM daily_close_log WHERE close_date = ?').bind(date).first<any>();
+  await ensureLedgerTables(db);
+  const lock = await getLockedDay(db, date);
+  const openingHead = await db.prepare('SELECT * FROM stock_opening_head WHERE base_date <= ? ORDER BY base_date DESC LIMIT 1').bind(date).first<any>();
   return c.json({
     success: true, date,
+    lock: lock ? { locked_by: lock.locked_by, locked_at: lock.locked_at, note: lock.note || '' } : null,
+    opening: openingHead ? { base_date: openingHead.base_date, counted_by: openingHead.counted_by } : null,
     check: head ? { checked_by: head.checked_by, checked_at: head.checked_at, start_time: head.start_time, end_time: head.end_time, remark: head.remark, applied_at: head.applied_at,
       items: items.length, defect_total: items.reduce((a, x) => a + (x.defect_qty || 0), 0), diffs } : null,
     opened, in_use: inUse,
     close: close ? { closed_by: close.closed_by, closed_at: close.closed_at, summary: close.summary, remark: close.remark, issues: JSON.parse(close.issues_json || '[]') } : null,
   });
+});
+
+
+// ============================================================================
+// ★ v3.12.0: 실사 기초재고 · 일마감 확정(잠금)  — '진짜 수불'
+//  - 기초재고 실사: 원료·LOT·소비기한·수량을 직접 센 값. 이 값에서 추정 없이 시작한다.
+//  - 일마감 확정: 확정한 날짜의 생산일보 원료 LOT·수불은 다시 계산해도 바뀌지 않는다 (해제는 사유 기록).
+//  - 확정 후 생산실적·입고가 바뀌면 '확정 후 변경됨'으로 표시한다.
+// ============================================================================
+let ledgerReady = false;
+export async function ensureLedgerTables(db: Bindings['DB']) {
+  if (ledgerReady) return;
+  await db.batch([
+    db.prepare(`CREATE TABLE IF NOT EXISTS stock_opening_head (base_date TEXT PRIMARY KEY, counted_by TEXT, counted_at TEXT, note TEXT, lot_count INTEGER)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS stock_opening (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, base_date TEXT NOT NULL, item_code TEXT NOT NULL, item_name TEXT, lot_number TEXT NOT NULL,
+      expiry_date TEXT, qty REAL NOT NULL, unit TEXT DEFAULT 'kg', UNIQUE(base_date, item_code, lot_number))`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS day_lock (
+      lock_date TEXT PRIMARY KEY, locked_by TEXT NOT NULL, locked_at TEXT NOT NULL, prod_sig TEXT, inbound_sig TEXT, note TEXT)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS day_lock_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, lock_date TEXT NOT NULL, action TEXT NOT NULL, by_name TEXT, reason TEXT, at TEXT)`),
+  ]);
+  ledgerReady = true;
+}
+
+const addDays = (d: string, n: number) => new Date(Date.parse(d) + n * 86400000).toISOString().slice(0, 10);
+const cleanD = (v: any) => String(v ?? '').replace(/^'/, '').trim().slice(0, 10);
+const numOf = (v: any) => { const n = parseFloat(String(v ?? '').replace(/,/g, '')); return Number.isFinite(n) ? n : 0; };
+const fnv = (s: string) => { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; } return h.toString(16); };
+
+/** 날짜별 생산실적 지문 (제품·채널·수량·LOT). 확정 후 바뀌었는지 확인용 */
+function productionSigs(prod: any[][], dates: Set<string>): Record<string, string> {
+  const lines: Record<string, string[]> = {};
+  for (const r of prod) {
+    const d = cleanD(r?.[0]); if (!dates.has(d)) continue;
+    (lines[d] ||= []).push(`${String(r[1] ?? '').trim()}|${String(r[5] ?? '').trim()}|${numOf(r[3])}|${String(r[4] ?? '').trim()}`);
+  }
+  const out: Record<string, string> = {};
+  for (const d of dates) out[d] = fnv((lines[d] || []).sort().join('\n'));
+  return out;
+}
+async function inboundSigs(db: Bindings['DB'], dates: string[]): Promise<Record<string, string>> {
+  if (!dates.length) return {};
+  const r = await db.prepare(`SELECT inbound_date, item_code, lot_number, origin_qty FROM inbound
+    WHERE quality_status = '합격' AND item_code LIKE 'R%' AND inbound_date >= ? AND inbound_date <= ?`).bind(dates[0], dates[dates.length - 1]).all<any>();
+  const lines: Record<string, string[]> = {};
+  for (const x of r.results || []) (lines[cleanD(x.inbound_date)] ||= []).push(`${x.item_code}|${x.lot_number}|${numOf(x.origin_qty)}`);
+  const out: Record<string, string> = {};
+  for (const d of dates) out[d] = fnv((lines[d] || []).sort().join('\n'));
+  return out;
+}
+
+export async function getLockedDay(db: Bindings['DB'], date: string) {
+  await ensureLedgerTables(db);
+  return db.prepare('SELECT * FROM day_lock WHERE lock_date = ?').bind(date).first<any>();
+}
+
+/** ERP 입고(합격) → 원료입고 시트 행 형식. A 입고일자, B 코드, C 이름, D 로트, E 입고량, F 단위, G 업체, H 소비기한, I 잔량 */
+export async function loadInboundRows(db: Bindings['DB']): Promise<any[][]> {
+  const inb = await db.prepare(`
+    SELECT i.inbound_date, i.item_code, COALESCE(m.item_name, i.item_code) AS item_name, i.lot_number,
+           i.origin_qty, COALESCE(m.unit, 'kg') AS unit, i.supplier, i.expiry_date, i.remain_qty
+    FROM inbound i LEFT JOIN master m ON m.item_code = i.item_code
+    WHERE i.quality_status = '합격' AND i.item_code LIKE 'R%' AND i.origin_qty > 0
+    ORDER BY i.inbound_date, i.lot_number
+  `).all<any>();
+  return (inb.results || []).map((r: any) => [r.inbound_date, r.item_code, r.item_name, r.lot_number, r.origin_qty, r.unit, r.supplier || '', r.expiry_date || '', r.remain_qty]);
+}
+
+/** 실사 기초재고 + 확정 날짜 (to 날짜 기준으로 유효한 실사 기준일) */
+export async function loadLedgerContext(db: Bindings['DB'], to: string): Promise<StockContext & { head?: any }> {
+  await ensureLedgerTables(db);
+  const head = await db.prepare('SELECT * FROM stock_opening_head WHERE base_date <= ? ORDER BY base_date DESC LIMIT 1').bind(to).first<any>();
+  let opening: StockContext['opening'];
+  if (head) {
+    const lots = (await db.prepare('SELECT * FROM stock_opening WHERE base_date = ? ORDER BY item_code, expiry_date').bind(head.base_date).all<any>()).results || [];
+    opening = { date: head.base_date, lots: lots.map((l: any) => ({ code: l.item_code, name: l.item_name || '', lot: l.lot_number, expiry: l.expiry_date || '', qty: Number(l.qty), unit: l.unit || 'kg' })) };
+  }
+  const locks: string[] = ((await db.prepare('SELECT lock_date FROM day_lock ORDER BY lock_date').all<any>()).results || []).map((r: any) => r.lock_date as string);
+  return { opening, lockedDates: opening ? locks.filter((d: string) => d >= opening!.date) : [], head };
+}
+
+/** 실사 방식이면 실사 기준일~to 까지 확정되지 않은 날을 다시 계산한다. 실사 기초재고가 없으면 기존(추정) 방식 */
+export async function rebuildWithContext(c: any, svc: GoogleSheetsService, from: string | undefined, to: string) {
+  const db = c.env.DB;
+  const inboundRows = await loadInboundRows(db);
+  const ctx = await loadLedgerContext(db, to);
+  let f0 = from || STOCK_BASELINE_DATE;
+  if (ctx.opening) {
+    const last = ctx.lockedDates && ctx.lockedDates.length ? ctx.lockedDates[ctx.lockedDates.length - 1] : '';
+    f0 = last ? addDays(last, 1) : ctx.opening.date;      // 확정된 날짜 다음 날부터
+    if (f0 > to) return { allLocked: true, mode: 'count' as const, baseline: ctx.opening.date, lockedThrough: last, dates: 0, lotMatchingRows: 0, dailyRows: 0, items: 0, negativeItems: [] as string[], unmatchedRows: 0 };
+  }
+  const openLots = await getOpenLotsForRange(db, f0, to);
+  const result = await svc.rebuildStockRange(f0, to, inboundRows, openLots, { opening: ctx.opening, lockedDates: ctx.lockedDates });
+  return { ...result, allLocked: false, from: f0, lockedThrough: ctx.lockedDates?.length ? ctx.lockedDates[ctx.lockedDates.length - 1] : '' };
+}
+
+/** 생산 등록·수량 변경 뒤 그날 원료 LOT + 수불 갱신. 실사 방식이면 실사 LOT 기준, 아니면 기존 방식 */
+export async function refreshStockForDay(c: any, svc: GoogleSheetsService, date: string) {
+  const ctx = await loadLedgerContext(c.env.DB, date);
+  if (ctx.opening && date >= ctx.opening.date) {
+    const r = await rebuildWithContext(c, svc, undefined, date);
+    return { handled: true, lot: { totalRows: r.lotMatchingRows }, daily: { new_rows: r.dailyRows }, result: r };
+  }
+  const lot = await svc.rebuildLotMatchingForDates([date], undefined, { openLots: await getOpenLotsForRange(c.env.DB, date, date) });
+  return { handled: false, lot, daily: undefined, result: undefined };
+}
+
+/** 생산 등록 직후 자동 갱신용: 실사 방식이면 여기서 모두 처리(handled=true), 아니면 기존 흐름을 계속 */
+export async function autoUpdateStockForDay(c: any, svc: GoogleSheetsService, date: string): Promise<{ handled: boolean; lot?: any; daily?: any; error?: string }> {
+  try {
+    const ctx = await loadLedgerContext(c.env.DB, date);
+    if (!(ctx.opening && date >= ctx.opening.date)) return { handled: false };
+    if (ctx.lockedDates?.includes(date)) return { handled: true, error: `${date} 은(는) 확정된 날짜라 원료 LOT·수불을 갱신하지 않았습니다` };
+    const r = await rebuildWithContext(c, svc, undefined, date);
+    return { handled: true, lot: { totalRows: r.lotMatchingRows }, daily: { new_rows: r.dailyRows } };
+  } catch (e: any) {
+    return { handled: true, error: `수불 갱신 실패: ${e.message}` };
+  }
+}
+
+// ── 실사 기초재고 ────────────────────────────────────────────────────────
+siteForms.get('/opening-count', async (c) => {
+  try {
+    const db = c.env.DB; await ensureLedgerTables(db);
+    const head = await db.prepare('SELECT * FROM stock_opening_head ORDER BY base_date DESC LIMIT 1').first<any>();
+    const lots = head ? ((await db.prepare('SELECT item_code, item_name, lot_number, expiry_date, qty, unit FROM stock_opening WHERE base_date = ? ORDER BY item_code, expiry_date').bind(head.base_date).all<any>()).results || []) : [];
+    const materials = ((await db.prepare("SELECT item_code, item_name, unit FROM master WHERE category = '원료' AND item_code LIKE 'R%' ORDER BY item_code").all<any>()).results || [])
+      .sort((a: any, b: any) => String(a.item_code).localeCompare(String(b.item_code), 'en', { numeric: true }));
+    const locked = await db.prepare('SELECT COUNT(*) AS n FROM day_lock').first<any>();
+    return c.json({ success: true, head, lots, materials, locked_days: locked?.n || 0, today: kstToday() });
+  } catch (e: any) { return c.json({ success: false, error: e.message }, 500); }
+});
+
+siteForms.post('/opening-count', async (c) => {
+  const b = await c.req.json().catch(() => ({}));
+  if (!isDate(b.base_date)) return c.json({ success: false, error: '기준일(실사한 날짜)이 필요합니다' }, 400);
+  const by = String(b.counted_by || '').trim();
+  if (!by) return c.json({ success: false, error: '실사자 이름을 입력해 주세요' }, 400);
+  const input: any[] = Array.isArray(b.lots) ? b.lots : [];
+  try {
+    const db = c.env.DB; await ensureLedgerTables(db);
+    const locked = await db.prepare('SELECT COUNT(*) AS n FROM day_lock').first<any>();
+    if ((locked?.n || 0) > 0) return c.json({ success: false, error: `확정된 날짜가 ${locked.n}일 있어 기준 재고를 바꿀 수 없습니다. '일마감 확정'에서 확정을 먼저 해제하세요.` }, 409);
+    const masters = new Set(((await db.prepare("SELECT item_code FROM master WHERE category = '원료'").all<any>()).results || []).map((r: any) => String(r.item_code).trim().toUpperCase()));
+    const errors: string[] = []; const warnings: string[] = []; const seen = new Set<string>(); const rows: any[] = [];
+    input.forEach((x, i) => {
+      const n = i + 1; const code = String(x.item_code || '').trim().toUpperCase(); const lot = String(x.lot_number || '').trim();
+      const qtyRaw = String(x.qty ?? '').trim();
+      if (!code && !lot && qtyRaw === '') return;                       // 빈 줄
+      const qty = Number(qtyRaw.replace(/,/g, ''));
+      if (!code) return void errors.push(`${n}번째 줄: 원료코드가 없습니다`);
+      if (!masters.has(code)) return void errors.push(`${n}번째 줄: 원료마스터에 없는 코드입니다 (${code})`);
+      if (!Number.isFinite(qty) || qty < 0) return void errors.push(`${n}번째 줄 ${code}: 수량이 올바르지 않습니다`);
+      if (qty === 0) return;                                            // 재고 0은 저장하지 않음
+      if (!lot) return void errors.push(`${n}번째 줄 ${code}: LOT 번호가 없습니다`);
+      const exp = cleanD(x.expiry_date);
+      if (!isDate(exp)) return void errors.push(`${n}번째 줄 ${code} ${lot}: 소비기한이 없거나 형식이 틀립니다 (YYYY-MM-DD)`);
+      if (exp < b.base_date) warnings.push(`${code} ${lot}: 소비기한(${exp})이 기준일보다 앞입니다 — 생산에 쓰이지 않습니다. 폐기 대상인지 확인하세요`);
+      const key = `${code}|${lot}`;
+      if (seen.has(key)) return void errors.push(`${n}번째 줄: ${code} ${lot} 가 두 번 입력되었습니다`);
+      seen.add(key);
+      rows.push({ code, name: String(x.item_name || '').trim(), lot, exp, qty: Math.round(qty * 10000) / 10000, unit: String(x.unit || 'kg').trim() || 'kg' });
+    });
+    if (errors.length) return c.json({ success: false, error: errors.slice(0, 12).join('\n') + (errors.length > 12 ? `\n… 외 ${errors.length - 12}건` : ''), errors }, 400);
+    if (!rows.length) return c.json({ success: false, error: '입력된 재고가 없습니다' }, 400);
+    const now = kstNow();
+    await db.batch([
+      db.prepare('DELETE FROM stock_opening'),
+      db.prepare('DELETE FROM stock_opening_head'),
+      ...rows.map((r) => db.prepare('INSERT INTO stock_opening (base_date, item_code, item_name, lot_number, expiry_date, qty, unit) VALUES (?,?,?,?,?,?,?)')
+        .bind(b.base_date, r.code, r.name || null, r.lot, r.exp, r.qty, r.unit)),
+      db.prepare('INSERT INTO stock_opening_head (base_date, counted_by, counted_at, note, lot_count) VALUES (?,?,?,?,?)').bind(b.base_date, by, now, b.note || null, rows.length),
+    ]);
+    return c.json({ success: true, saved: rows.length, items: new Set(rows.map((r) => r.code)).size, base_date: b.base_date, warnings,
+      message: `${b.base_date} 시작 재고 ${rows.length}개 LOT를 저장했습니다. 이제 "수불 다시 맞추기"를 실행하면 이 재고에서 이어집니다.` });
+  } catch (e: any) { return c.json({ success: false, error: e.message }, 500); }
+});
+
+// ── 일마감 확정(잠금) ────────────────────────────────────────────────────
+siteForms.get('/day-lock', async (c) => {
+  try {
+    const db = c.env.DB; await ensureLedgerTables(db);
+    const head = await db.prepare('SELECT * FROM stock_opening_head ORDER BY base_date DESC LIMIT 1').first<any>();
+    const locks: any[] = ((await db.prepare('SELECT * FROM day_lock ORDER BY lock_date DESC LIMIT 90').all<any>()).results || []);
+    const logs: any[] = ((await db.prepare('SELECT lock_date, action, by_name, reason, at FROM day_lock_log ORDER BY id DESC LIMIT 20').all<any>()).results || []);
+    let changed: Record<string, { production: boolean; inbound: boolean }> = {}; let changeError = '';
+    if (locks.length) {
+      try {
+        const dates = locks.map((l) => l.lock_date as string).sort();
+        const prod = await sheetSvc(c).readSheet('생산실적', 'A2:H');
+        const ps = productionSigs(prod, new Set(dates)); const is = await inboundSigs(db, dates);
+        for (const l of locks) changed[l.lock_date] = { production: !!l.prod_sig && ps[l.lock_date] !== l.prod_sig, inbound: !!l.inbound_sig && is[l.lock_date] !== l.inbound_sig };
+      } catch (e: any) { changeError = e.message; }
+    }
+    const lastLocked = locks.length ? locks[0].lock_date : '';
+    return c.json({ success: true, today: kstToday(), opening: head ? { base_date: head.base_date, counted_by: head.counted_by, counted_at: head.counted_at, lot_count: head.lot_count } : null,
+      locks: locks.map((l) => ({ date: l.lock_date, by: l.locked_by, at: l.locked_at, note: l.note || '', changed: changed[l.lock_date] || null })),
+      last_locked: lastLocked, next_open: lastLocked ? addDays(lastLocked, 1) : (head ? head.base_date : ''), change_check_error: changeError, logs });
+  } catch (e: any) { return c.json({ success: false, error: e.message }, 500); }
+});
+
+siteForms.post('/day-lock/confirm', async (c) => {
+  const b = await c.req.json().catch(() => ({}));
+  const through = b.through; const by = String(b.by || '').trim();
+  if (!isDate(through)) return c.json({ success: false, error: '확정할 날짜가 필요합니다' }, 400);
+  if (!by) return c.json({ success: false, error: '확정자 이름을 입력해 주세요' }, 400);
+  if (through > kstToday()) return c.json({ success: false, error: '오늘 이후 날짜는 확정할 수 없습니다' }, 400);
+  try {
+    const db = c.env.DB; await ensureLedgerTables(db);
+    const ctx = await loadLedgerContext(db, through);
+    if (!ctx.opening) return c.json({ success: false, error: '먼저 "기초재고 실사"를 저장해야 확정할 수 있습니다 (실사 기준일 이후 날짜만 확정 가능)' }, 400);
+    const last = ctx.lockedDates && ctx.lockedDates.length ? ctx.lockedDates[ctx.lockedDates.length - 1] : '';
+    const start = last ? addDays(last, 1) : ctx.opening.date;
+    if (through < start) return c.json({ success: false, error: `${through} 은(는) 이미 확정되었습니다 (확정: ~${last})` }, 400);
+    const svc = sheetSvc(c);
+    // 확정 직전에 확정되지 않은 날짜(start~through)를 최신 생산·입고·개봉 기록으로 다시 계산
+    const r: any = await rebuildWithContext(c, svc, undefined, through);
+    const problems = { negativeItems: r.negativeItems || [], unmatchedRows: r.unmatchedRows || 0 };
+    const hasProblem = problems.negativeItems.length > 0 || problems.unmatchedRows > 0;
+    if (hasProblem && !b.force) {
+      return c.json({ success: false, needForce: true, problems, range: { from: start, to: through },
+        message: `확정 전 확인이 필요합니다 — LOT 미확인 ${problems.unmatchedRows}건${problems.negativeItems.length ? ` · 마이너스 재고 원료: ${problems.negativeItems.join(', ')}` : ''}.\n입고·실사 누락을 먼저 바로잡는 것이 좋습니다. 그래도 확정하면 '확인 필요 상태로 확정'으로 기록됩니다.` }, 409);
+    }
+    const dates: string[] = []; for (let d = start; d <= through; d = addDays(d, 1)) dates.push(d);
+    const prod = await svc.readSheet('생산실적', 'A2:H');
+    const ps = productionSigs(prod, new Set(dates)); const is = await inboundSigs(db, dates);
+    const now = kstNow();
+    const note = hasProblem ? `확인필요 상태로 확정: LOT미확인 ${problems.unmatchedRows}건, 마이너스 ${problems.negativeItems.join(',') || '없음'}` : '';
+    await db.batch([
+      ...dates.map((d) => db.prepare('INSERT OR REPLACE INTO day_lock (lock_date, locked_by, locked_at, prod_sig, inbound_sig, note) VALUES (?,?,?,?,?,?)').bind(d, by, now, ps[d], is[d], note || null)),
+      db.prepare('INSERT INTO day_lock_log (lock_date, action, by_name, reason, at) VALUES (?,?,?,?,?)').bind(through, '확정', by, `${start}~${through} (${dates.length}일)${note ? ' ' + note : ''}`, now),
+    ]);
+    return c.json({ success: true, from: start, to: through, days: dates.length, forced: hasProblem, problems,
+      message: `${start} ~ ${through} (${dates.length}일) 확정했습니다. 이 날짜의 생산일보 원료 LOT와 수불은 이제 바뀌지 않습니다.` });
+  } catch (e: any) { return c.json({ success: false, error: e.message }, 500); }
+});
+
+siteForms.post('/day-lock/unlock', async (c) => {
+  const b = await c.req.json().catch(() => ({}));
+  const from = b.from; const by = String(b.by || '').trim(); const reason = String(b.reason || '').trim();
+  if (!isDate(from)) return c.json({ success: false, error: '해제를 시작할 날짜가 필요합니다' }, 400);
+  if (!by) return c.json({ success: false, error: '해제자 이름을 입력해 주세요' }, 400);
+  if (reason.length < 2) return c.json({ success: false, error: '해제 사유를 적어 주세요 (기록으로 남습니다)' }, 400);
+  try {
+    const db = c.env.DB; await ensureLedgerTables(db);
+    const rows: any[] = ((await db.prepare('SELECT lock_date FROM day_lock WHERE lock_date >= ? ORDER BY lock_date').bind(from).all<any>()).results || []);
+    if (!rows.length) return c.json({ success: false, error: `${from} 이후 확정된 날짜가 없습니다` }, 400);
+    const now = kstNow();
+    await db.batch([
+      db.prepare('DELETE FROM day_lock WHERE lock_date >= ?').bind(from),
+      db.prepare('INSERT INTO day_lock_log (lock_date, action, by_name, reason, at) VALUES (?,?,?,?,?)').bind(from, '해제', by, `${rows[0].lock_date}~${rows[rows.length - 1].lock_date} (${rows.length}일) 사유: ${reason}`, now),
+    ]);
+    return c.json({ success: true, unlocked: rows.length, from, message: `${from} 이후 ${rows.length}일의 확정을 풀었습니다. 수정 후 다시 확정해 주세요.` });
+  } catch (e: any) { return c.json({ success: false, error: e.message }, 500); }
 });

@@ -3,6 +3,7 @@
 import { Hono } from 'hono';
 import { GoogleSheetsService, STOCK_BASELINE_DATE } from '../services/GoogleSheetsService';
 import { getOpenLotsForRange, rebuildWithContext } from './site-forms';
+import { buildLotVerdict } from '../services/ReportExclusion'
 
 type Bindings = {
   DB: D1Database;
@@ -1847,6 +1848,8 @@ sheets.get('/v2/output/material-usage', async (c) => {
 
   try {
     const date = c.req.query('date') || new Date().toISOString().split('T')[0];
+    // ★ v3.12.2: exclude_unreconciled=true → 원료 LOT 차감이 안 된 제품은 원료·반제품 사용 현황에서도 뺀다 (제품 목록과 맞추기 위함)
+    const excludeUnreconciled = c.req.query('exclude_unreconciled') === 'true';
     
     // ★★★ v3.6.137: 원료마스터에서 원료명 맵 조회 (SSOT - 원료는 원료마스터에 있음) ★★★
     // 원료마스터 구조: A=품목코드, B=품목명, C=카테고리, D=단위, E=안전재고
@@ -1874,7 +1877,8 @@ sheets.get('/v2/output/material-usage', async (c) => {
     });
     
     // ★★★ 1. 일별수불부 시트에서 사용량 조회 (SSOT) ★★★
-    const dailyStockData = await service.readSheet('일별수불부', 'A2:H');
+    // ★ v3.12.2: 제외 모드에서는 수불부 합계가 제외 제품의 사용량까지 포함하므로 쓰지 않고, 아래 로트매칭(포함 제품만) 합계로 사용량을 만든다
+    const dailyStockData = excludeUnreconciled ? [] : await service.readSheet('일별수불부', 'A2:H');
     
     const usageMap = new Map<string, { item_code: string; item_name: string; usage_qty: number; unit: string }>();
     
@@ -1918,6 +1922,23 @@ sheets.get('/v2/output/material-usage', async (c) => {
     // 구조: A:생산일, B:제품LOT, C:원료코드, D:원료명, E:사용량, F:원료LOT, G:유통기한
     const lotMatchingData = await service.readSheet('로트매칭', 'A2:G');
     
+    // ★ v3.12.2: 제외 모드 — 차감이 안 된 제품 LOT 목록 (로트매칭 B열 키) 과 생산실적 키
+    const excludedLotKeys = new Set<string>();
+    const excludedProdKeys = new Set<string>();
+    let excludedProductCount = 0;
+    if (excludeUnreconciled) {
+      const todays = await service.getProductionRecords(date);
+      const { verdictOf, lotKeyOf } = buildLotVerdict(lotMatchingData, date);
+      for (const p of todays) {
+        if (verdictOf(p)) {
+          excludedProductCount++;
+          const k = lotKeyOf(p);
+          if (k) excludedLotKeys.add(k);
+          excludedProdKeys.add(`${p.product_code}|${p.lot_number}`);
+        }
+      }
+    }
+    
     // ★★★ v3.5.96: 여러 LOT 사용 시 모두 저장 (배열) ★★★
     const lotMap = new Map<string, Array<{ lot_number: string; expiry_date: string; usage_qty: number }>>();
     const lotNameMap = new Map<string, string>();
@@ -1933,6 +1954,7 @@ sheets.get('/v2/output/material-usage', async (c) => {
         rowDate = rowDate.replace(/^'/, '');
       }
       if (rowDate !== date) return;
+      if (excludeUnreconciled && excludedLotKeys.has(String(row[1] ?? ''))) return;   // ★ v3.12.2: 차감 안 된 제품의 원료 행은 제외
       
       const itemCode = row[2] || '';
       
@@ -2035,6 +2057,7 @@ sheets.get('/v2/output/material-usage', async (c) => {
       
       const productCode = prod[1]?.toString() || '';
       const quantity = parseFloat(prod[3]?.toString() || '0') || 0;
+      if (excludeUnreconciled && excludedProdKeys.has(`${productCode}|${prod[4]?.toString() || ''}`)) continue;   // ★ v3.12.2
       
       const sfItems = sfBomMap[productCode] || [];
       for (const sf of sfItems) {
@@ -2092,6 +2115,7 @@ sheets.get('/v2/output/material-usage', async (c) => {
         total_usage: sfRecords.reduce((sum, r) => sum + r.total_usage, 0),
         data: sfRecords
       },
+      excluded_unreconciled: excludeUnreconciled ? excludedProductCount : undefined,   // ★ v3.12.2
       note: '★ v3.6.51: 원료(data) + 반제품(sf_usage) 분리. SF 원료는 SF_BOM 전개되어 원료로 변환됨'
     });
   } catch (error: any) {
@@ -2816,9 +2840,27 @@ sheets.get('/v2/output/production-report', async (c) => {
     const date = c.req.query('date') || new Date().toISOString().split('T')[0];
     // ★ include_materials=true 일 때만 원료 매칭 데이터 포함 (기본값: false)
     const includeMaterials = c.req.query('include_materials') === 'true';
+    // ★ v3.12.2: exclude_unreconciled=true → 원료 LOT 차감이 안 된 제품(BOM 없음·재고부족·LOT 미지정)은 일보에서 뺀다
+    const excludeUnreconciled = c.req.query('exclude_unreconciled') === 'true';
     
     // 1. 생산실적 조회
-    const productions = await service.getProductionRecords(date);
+    const allProductions = await service.getProductionRecords(date);
+    let productions = allProductions;
+    const excludedItems: any[] = [];
+    if (excludeUnreconciled && allProductions.length > 0) {
+      const lotRows = await service.readSheet('로트매칭', 'A2:G');
+      const { verdictOf } = buildLotVerdict(lotRows, date);
+      productions = [];
+      for (const p of allProductions) {
+        const why = verdictOf(p);
+        if (why) {
+          excludedItems.push({ product_code: p.product_code, product_name: p.product_name, lot_number: p.lot_number,
+                               quantity: p.quantity, channel: p.channel, reason: why });
+        } else {
+          productions.push(p);
+        }
+      }
+    }
     
     if (productions.length === 0) {
       return c.json({
@@ -2829,7 +2871,9 @@ sheets.get('/v2/output/production-report', async (c) => {
           title: `생산일보 - ${date}`,
           total_items: 0,
           total_quantity: 0,
-          items: []
+          items: [],
+          excluded: excludedItems,
+          excluded_count: excludedItems.length
         }
       });
     }
@@ -2946,7 +2990,10 @@ sheets.get('/v2/output/production-report', async (c) => {
         title: `생산일보 - ${date}`,
         total_items: reportItems.length,
         total_quantity: productions.reduce((sum, p) => sum + p.quantity, 0),
-        items: reportItems
+        items: reportItems,
+        // ★ v3.12.2: 제외된 건 (화면 안내용 — 인쇄물에는 표시하지 않음)
+        excluded: excludeUnreconciled ? excludedItems : undefined,
+        excluded_count: excludeUnreconciled ? excludedItems.length : undefined
       },
       note: includeMaterials 
         ? '★ 원료 매칭 데이터 포함'

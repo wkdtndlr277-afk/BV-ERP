@@ -54408,8 +54408,8 @@ async function generateDailyReportPdf() {
   try {
     // 올바른 생산일보 API 호출 (Google Sheets 기반)
     const [prodRes, matRes] = await Promise.all([
-      axios.get(`/api/sheets/v2/output/production-report?date=${date}`),
-      axios.get(`/api/sheets/v2/output/material-usage?date=${date}`)  // ★ 로트매칭 기반 원료사용현황 (LOT+소비기한 포함)
+      axios.get(`/api/sheets/v2/output/production-report?date=${date}&exclude_unreconciled=true`),   // ★ v3.12.2: 원료 LOT 차감이 안 된 제품은 제외
+      axios.get(`/api/sheets/v2/output/material-usage?date=${date}&exclude_unreconciled=true`)  // ★ 로트매칭 기반 원료사용현황 (LOT+소비기한 포함)
     ]);
     
     const res = prodRes;
@@ -54458,6 +54458,17 @@ async function generateDailyReportPdf() {
               </div>
             </div>
           </div>
+          
+          ${(report.excluded_count || 0) > 0 ? `
+          <details class="bg-yellow-50 border border-yellow-200 rounded-lg px-4 py-2 text-sm text-gray-700">
+            <summary class="cursor-pointer">
+              원료 LOT 차감이 안 된 <strong>${report.excluded_count}건</strong>(생산 ${(report.excluded || []).reduce((s, x) => s + (x.quantity || 0), 0).toLocaleString()}개)은 일보에서 제외했습니다. (화면 안내 — 인쇄물에는 표시되지 않습니다)
+            </summary>
+            <ul class="mt-2 text-xs space-y-1">
+              ${(report.excluded || []).map(x => '<li>' + (x.product_code || '') + ' ' + (x.product_name || '') + ' · ' + (x.quantity || 0).toLocaleString() + '개 · ' + (x.reason || '') + '</li>').join('')}
+            </ul>
+          </details>
+          ` : ''}
           
           ${items.length > 0 ? `
           <div class="overflow-x-auto max-h-[400px] border rounded-lg">
@@ -54638,8 +54649,8 @@ async function printDailyReportPdf(date) {
     
     // ★★★ 생산일보 + 일별수불부 기반 원료사용현황 API 동시 호출 ★★★
     const [prodRes, matRes] = await Promise.all([
-      axios.get(`/api/sheets/v2/output/production-report?date=${date}`),
-      axios.get(`/api/sheets/v2/output/material-usage?date=${date}`)  // ★ 일별수불부 시트 기준 (SSOT)
+      axios.get(`/api/sheets/v2/output/production-report?date=${date}&exclude_unreconciled=true`),   // ★ v3.12.2: 원료 LOT 차감이 안 된 제품은 제외
+      axios.get(`/api/sheets/v2/output/material-usage?date=${date}&exclude_unreconciled=true`)  // ★ 원료 사용량: 출력되는 제품 기준 (로트매칭 합계)
     ]);
     
     const res = prodRes;
@@ -54658,8 +54669,13 @@ async function printDailyReportPdf(date) {
     const summary = report.summary || {};
     
     if (items.length === 0) {
-      showToast('해당 일자 생산 데이터가 없습니다', 'warning');
+      showToast((report.excluded_count || 0) > 0
+        ? `원료 LOT 차감이 안 된 ${report.excluded_count}건만 있어 출력할 내용이 없습니다`
+        : '해당 일자 생산 데이터가 없습니다', 'warning');
       return;
+    }
+    if ((report.excluded_count || 0) > 0) {
+      showToast(`원료 LOT 차감이 안 된 ${report.excluded_count}건은 제외하고 출력합니다`, 'info');   // 화면 안내만 (인쇄물에는 표시 안 함)
     }
     
     // ========== 1. 생산실적 테이블 (출고/재고 컬럼 삭제) ==========
